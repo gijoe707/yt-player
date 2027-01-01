@@ -6,6 +6,12 @@
     <!-- YouTube refuses to play (error 153) without a referrer. -->
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <title>Learning Room</title>
+    <!-- use-credentials: the manifest must still load when APP_PASSWORD is set. -->
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+    <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icons/icon-180.png" />
+    <meta name="theme-color" content="#1865f2" />
+    <meta name="mobile-web-app-capable" content="yes" />
   </head>
   <body>
     <div id="root"></div>

@@ -46,7 +46,7 @@ export function createApp({ appPassword, mediaDir, distDir, db, trustProxy = 'lo
 
     const watch = encodeURIComponent(`https://www.youtube.com/watch?v=${youtubeId}`);
     try {
-      const r = await fetch(`${youtube.HOST}/oembed?format=json&url=${watch}`, {
+      const r = await fetch(`${youtube.HOST}/oembed?format=json&maxwidth=1600&maxheight=1600&url=${watch}`, {
         signal: AbortSignal.timeout(8000),
       });
       if (r.status === 401 || r.status === 403) {
@@ -55,7 +55,9 @@ export function createApp({ appPassword, mediaDir, distDir, db, trustProxy = 'lo
       if (r.status === 400 || r.status === 404) return res.status(404).json({ error: 'Video not found' });
       if (!r.ok) return res.status(502).json({ error: `YouTube answered ${r.status}` });
       const data = await r.json();
-      res.json({ title: data.title, author: data.author_name, thumbnail: data.thumbnail_url });
+      // Width over height, as YouTube would size its embed: 16/9, 4/3 and so on.
+      const aspect = data.width > 0 && data.height > 0 ? data.width / data.height : null;
+      res.json({ title: data.title, author: data.author_name, thumbnail: data.thumbnail_url, aspect });
     } catch {
       res.status(502).json({ error: 'Could not reach YouTube' });
     }

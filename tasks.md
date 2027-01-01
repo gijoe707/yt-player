@@ -49,3 +49,5 @@ Source: `master-prompt.md`. `[x]` = done and verified.
 - [x] T26 Owner role: `OWNER_TOKEN_HASH`, own-file routes restricted to owner (9.6)
 - [ ] T27 Acceptance criteria from 9.7 all pass, README documents env vars, webhook URL and data deletion (9.7). README done and every criterion passes except a real test-mode payment. Open until T28.
 - [ ] T28 Needs a person: make one payment with Razorpay test-mode keys on the HTTPS site, then a refund, and check the webhook in the log
+- [x] T31 Videos that are not 16:9 are no longer cropped at top and bottom
+- [x] T32 Installable as an app (PWA): manifest, icons, service worker

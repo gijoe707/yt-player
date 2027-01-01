@@ -23,6 +23,16 @@ All of this goes through the server, which uses `www.youtube-nocookie.com` and `
 
 Search uses YouTube's internal web API with Restricted Mode on. It needs no key, but YouTube can change it without notice; pasting links still works if search stops.
 
+## Install as an app
+
+The built app (`npm run build`, then `npm start`) can be installed. `npm run dev` cannot.
+
+- **Computer (Chrome, Edge):** click the install icon in the address bar.
+- **Android (Chrome):** menu, then "Install app" or "Add to Home screen".
+- **iPhone, iPad (Safari):** Share, then "Add to Home Screen".
+
+Browsers only allow this on `https://` addresses and on `localhost`, so phones need the deployed site, not `http://<computer's IP>:3001`. The installed app opens without a connection and shows the lessons, but videos still need the server and internet.
+
 ## Deploy on a VPS
 
 ```bash

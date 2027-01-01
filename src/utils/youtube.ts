@@ -25,6 +25,7 @@ export interface VideoInfo {
   title: string;
   author: string;
   thumbnail: string;
+  aspect: number | null;
 }
 
 export async function fetchVideoInfo(youtubeId: string): Promise<VideoInfo> {

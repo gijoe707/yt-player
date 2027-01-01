@@ -1,4 +1,5 @@
-import { type Ref, useEffect, useImperativeHandle, useRef } from 'react';
+import { type Ref, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { fetchVideoInfo } from '../utils/youtube';
 
 export type PlayerStatus = 'loading' | 'ready' | 'playing' | 'paused' | 'buffering' | 'ended' | 'error';
 
@@ -132,9 +133,25 @@ export function YouTubeEngine(props: EngineProps & { videoId: string; signedIn: 
     };
   }, [props.videoId, props.signedIn]);
 
+  // YouTube fits the picture to the frame's width, so a video narrower than 16:9
+  // needs a narrower frame or its top and bottom would be cut off.
+  const [aspect, setAspect] = useState(16 / 9);
+  useEffect(() => {
+    let cancelled = false;
+    setAspect(16 / 9);
+    fetchVideoInfo(props.videoId).then(
+      (info) => !cancelled && info.aspect && setAspect(info.aspect),
+      () => {}, // keep the widescreen frame
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [props.videoId]);
+  const width = `${Math.min(1, aspect / (16 / 9)) * 100}%`;
+
   // Three times the box height, centred: the picture stays put while YouTube's
   // title bar, logo and suggestion shelf land outside the visible area.
-  return <div ref={host} className="pointer-events-auto absolute inset-x-0 -top-full h-[300%] [&>iframe]:h-full [&>iframe]:w-full" />;
+  return <div ref={host} style={{ width }} className="pointer-events-auto absolute inset-x-0 -top-full mx-auto h-[300%] [&>iframe]:h-full [&>iframe]:w-full" />;
 }
 
 export function FileEngine(props: EngineProps & { src: string }) {
