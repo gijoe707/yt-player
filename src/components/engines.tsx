@@ -26,7 +26,7 @@ function loadYouTubeApi(): Promise<void> {
   apiPromise ??= new Promise((resolve, reject) => {
     (window as Window & { onYouTubeIframeAPIReady?: () => void }).onYouTubeIframeAPIReady = () => resolve();
     const script = document.createElement('script');
-    script.src = 'https://www.youtube.com/iframe_api';
+    script.src = '/api/youtube-iframe-api.js';
     script.onerror = () => {
       apiPromise = null;
       script.remove();

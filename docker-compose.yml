@@ -1,0 +1,16 @@
+services:
+  yt-player:
+    build: .
+    image: yt-player:latest
+    container_name: yt-player
+    restart: unless-stopped
+    init: true
+    # No host port: reached only through Nginx Proxy Manager (learn.bharathi.app).
+    volumes:
+      - ./media:/media:ro
+    networks:
+      - npm_default
+
+networks:
+  npm_default:
+    external: true
