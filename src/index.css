@@ -1,0 +1,37 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-page: #f7f8fa;
+  --color-accent: #1865f2;
+  --color-done: #00a60e;
+  --color-ink: #14213d;
+}
+
+body {
+  @apply bg-page text-ink antialiased;
+}
+
+button:not(:disabled),
+select,
+summary {
+  cursor: pointer;
+}
+
+input[type='range'] {
+  accent-color: var(--color-accent);
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold hover:bg-slate-50 disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply border-accent bg-accent text-white hover:bg-blue-700;
+  }
+  .field {
+    @apply rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm;
+  }
+  .icon-btn {
+    @apply inline-flex shrink-0 items-center justify-center rounded-md p-1.5 hover:bg-slate-500/20 disabled:opacity-30;
+  }
+}
