@@ -2,7 +2,7 @@
 
 Build a distraction-free educational video player with a Khan Academy-style interface. It is strictly for kids' education: no recommendations, no external links, no visible YouTube branding or controls, and full parental control over the curriculum. It must run on a VPS.
 
-> Changed from the original (see `master-prompt.original.md`): **yt-dlp is gone.** It is blocked on server IPs unless given account cookies, which puts the account at risk. The server now never fetches video from YouTube.
+> Changed from the original (see `master-prompt.original.md`): **yt-dlp is gone.** It is blocked on server IPs unless given account cookies, which puts the account at risk. The server never fetches video from YouTube, for any account tier.
 
 ## 1. Stack
 
@@ -10,7 +10,7 @@ Build a distraction-free educational video player with a Khan Academy-style inte
 - Frontend: Vite + React + TypeScript + Tailwind CSS, `lucide-react` icons.
 - Backend: small Node.js / Express server (`server/index.js`).
 - `npm run dev` starts both (Vite proxies `/api` and `/media`). `npm run build && npm start` serves the built app from Express in production.
-- Persistence: curriculum, settings and progress in `localStorage`, with JSON export / import.
+- Persistence: curriculum, settings and progress in `localStorage`, with JSON export / import. The free, local-only mode never needs the server. Section 9 adds optional server sync for paying users.
 
 ## 2. Video sources
 
@@ -27,15 +27,15 @@ Each video is one of two kinds.
 
 Known limits, to be stated in the README: YouTube may play ads, which an embed cannot remove (a setting switches to `youtube.com` so a signed-in Premium account can apply); some videos forbid embedding; covering and cropping the player goes against YouTube's embedded-player terms.
 
-**B. Own file (no YouTube at all).** MP4 / WebM files the parent copies into `./media/` on the server, or any direct video URL. Played in a native `<video>` element. No ads, no branding.
+**B. Own file (no YouTube at all).** MP4 / WebM files the operator copies into `./media/` on the server, or any direct video URL. Played in a native `<video>` element. No ads, no branding.
 
 ## 3. Server
 
 - `GET /api/info/:youtubeId`: title and thumbnail from YouTube's public oEmbed endpoint (no key, no cookies). Reports clearly when a video is missing or not embeddable. Only a valid 11-character ID is accepted.
 - `GET /api/media`: lists video files in `./media/`.
 - `/media/*`: serves those files with HTTP Range support.
-- Optional `APP_PASSWORD` environment variable puts the whole site behind HTTP Basic auth.
-- No endpoint writes to the server.
+- Optional `APP_PASSWORD` environment variable puts the whole site behind HTTP Basic auth. (Premium accounts in section 9 log in on top of it. Only the Razorpay webhook, which checks its own signature, is let through without it.)
+- Apart from the premium endpoints in section 9, no endpoint writes to the server.
 
 ## 4. Data model
 
@@ -57,6 +57,7 @@ One custom control bar for both source kinds: play / pause (clicking the picture
 - Main area: breadcrumbs, 16:9 player, title, parent notes, "Mark as Completed" toggle, Previous / Next.
 - Calm high-readability look: background `#F7F8FA`, white cards, navy/slate text, accent `#1865F2`, completed `#00A60E`.
 - Usable on a tablet. No ads of our own, external links or popups.
+- Premium UI (section 9) is confined to a Settings / Account panel behind Parent Mode. It never shows upsell banners in the child's view.
 
 ## 7. Parent Mode
 
@@ -77,3 +78,113 @@ The PIN is a guard against children, not security: it lives in the browser.
 - `npm run build` has zero errors; unit tests pass; check the real app in a browser.
 - Track work in `tasks.md`.
 - README with run and VPS deployment steps.
+
+## 9. Premium Accounts & Server-Side Curriculum Sync (Razorpay)
+
+Add an optional **Premium Cloud Sync** tier. A paying user's curriculum (folders, playlists, YouTube links, notes, progress) is saved on the server so it follows them across devices. The free local mode stays fully working and unchanged.
+
+### 9.0 Scope and principles
+
+- **Metadata only for customers.** The server stores curriculum JSON, YouTube IDs and progress. It never downloads, caches or proxies video for customer accounts. This applies to everyone except the owner's own files (9.6).
+- **Zero personal data.** No email, phone, name or password is asked for or stored. Razorpay collects any payer details on its own checkout; we keep only its order and payment IDs.
+- **Off by default.** Without `SERVER_PEPPER` the premium routes do not exist.
+- **Free mode is untouched.** Without an account, the app behaves exactly as sections 1–8 describe.
+- **Sections 1 and 3 are amended** by this section: the server now accepts writes, but only on the premium routes listed below.
+
+### 9.1 Passkey accounts
+
+- **Creation:** `POST /api/auth/create-passkey` generates a random 256-bit token with `crypto.randomBytes(32)`, encoded as base32 in groups of four for readability (e.g. `K7QM-2XDP-...`). Never use MD5, or any value that is not cryptographically random.
+- **Storage:** the server stores only `HMAC-SHA256(SERVER_PEPPER, token)` in `accounts.token_hash`. The raw token is never stored or logged. Because the token already has 256 bits of entropy, a fast keyed hash is enough; a slow KDF such as Argon2 adds nothing here.
+- **Lookup:** the client sends the token once, at login. The server computes the HMAC and looks up the row. Compare with `crypto.timingSafeEqual`.
+- **One-time save screen:** after creation, show a full-screen "Save this passkey" step with:
+  - the passkey in large monospace text,
+  - a **Copy** button and a **Download .txt** button,
+  - a warning that losing it means losing access to the saved curriculum, and that it cannot be recovered,
+  - a required checkbox ("I have saved my passkey"). The Continue button stays disabled until it is ticked.
+- **Sessions:** the passkey is sent only at login. Login returns a session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`, 30-day expiry). Later requests use the cookie, so the passkey does not sit in JavaScript or in every request. Log out clears the cookie.
+- **Rotation:** a logged-in user can rotate the passkey (`POST /api/auth/rotate`). This issues a new token and invalidates the old one and all other sessions.
+- **Account deletion:** `DELETE /api/account` removes the account, its curriculum and its sessions, and states that payment records are kept for legal tax purposes. Required under India's DPDP Act for user-initiated erasure.
+
+### 9.2 Payments (Razorpay)
+
+All Razorpay secrets are server-side environment variables: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`. The price is set by `PREMIUM_PRICE_PAISE` (integer paise, INR; e.g. 49900 = ₹499). Never put the secret or price logic in the client.
+
+1. **Create order:** `POST /api/billing/create-order` (requires a session). Creates a Razorpay order with amount from `PREMIUM_PRICE_PAISE`, currency `INR`, and a `receipt` of the form `acct_<accountId>_<timestamp>`, kept under the 40-character limit. Rate-limited (see 9.5).
+2. **Checkout:** the client opens Razorpay Checkout with the returned `order_id` and public `key_id` only.
+3. **Verify:** `POST /api/billing/verify` receives `razorpay_order_id`, `razorpay_payment_id`, `razorpay_signature`. The server checks `HMAC-SHA256(order_id + "|" + payment_id, KEY_SECRET)` against the signature with `timingSafeEqual`. On success it records the payment and sets `premium_status` to active. This is a fast path for the UI only.
+4. **Webhook (source of truth):** `POST /api/billing/webhook` reads the **raw request body** (Express raw parser on this route only). It verifies `X-Razorpay-Signature` as `HMAC-SHA256(raw_body, RAZORPAY_WEBHOOK_SECRET)`. It handles `order.paid` and `payment.captured` idempotently: each event ID is stored in `webhook_events` with a unique key, and a repeat is acknowledged with 200 and ignored. Premium is granted only after this confirmation, or after a verified signature from step 3 that the webhook later confirms (it lapses after 72 hours without one).
+5. **Refunds and disputes:** `refund.processed` and `payment.dispute.created` revoke premium. Revocation also goes through the idempotent event table.
+6. **Unpaid state:** accounts without confirmed payment can log in and see their Account panel with an upgrade button, but every curriculum route returns `402`.
+
+### 9.3 Server API
+
+Tables (SQLite via `better-sqlite3`, or Postgres if the VPS setup prefers it):
+
+- `accounts`: `id`, `token_hash` (unique), `role` (`owner` | `customer`), `premium_status` (`none` | `active` | `revoked`), `created_at`.
+- `sessions`: `id`, `account_id`, `session_hash`, `expires_at`.
+- `payments`: `id`, `account_id`, `razorpay_order_id` (unique), `razorpay_payment_id`, `amount_paise`, `currency`, `status`, `verified_at`.
+- `webhook_events`: `event_id` (primary key), `type`, `received_at`.
+- `curricula`: `account_id` (primary key), `payload_json`, `version` (integer), `updated_at`.
+
+Endpoints:
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| POST | `/api/auth/create-passkey` | none (rate-limited) | Issue a new passkey and session, with the one-time save step |
+| POST | `/api/auth/login` | none (rate-limited) | Validate passkey, set session cookie, return `{ premium_status }` |
+| POST | `/api/auth/logout` | session | Clear session |
+| POST | `/api/auth/rotate` | session | Issue a new passkey, invalidate old one |
+| GET | `/api/account` | none | Whether accounts are on, who is logged in, premium status, price |
+| DELETE | `/api/account` | session | Delete account and curriculum |
+| POST | `/api/billing/create-order` | session | Create Razorpay order |
+| POST | `/api/billing/verify` | session | Verify checkout signature |
+| POST | `/api/billing/webhook` | Razorpay signature | Idempotent event handling |
+| GET | `/api/curriculum` | session + premium | Load `{ version, updatedAt, data }` |
+| PUT | `/api/curriculum` | session + premium | Save, with version check (9.4) |
+
+Status codes: `401` no or invalid session; `402` session valid but not premium; `403` action reserved for the owner role; `409` version conflict; `413` payload too large; `429` rate limited.
+
+### 9.4 Curriculum sync
+
+- **Schema:** the PUT body must pass the same `parseAppData` validation used for JSON import. Unknown fields are rejected, not stored. Settings, including the PIN, are not synced. Schema and count errors answer `400`.
+- **Limits:** payload at most 512 KB; at most 2,000 nodes; depth at most 8; titles at most 200 characters; notes at most 2,000 characters.
+- **YouTube only for customers:** premium curricula may contain only `youtubeId` sources (11-character ID regex). Own-file and direct-URL sources are rejected with `422`, because they would let a customer point the app at arbitrary hosts or files.
+- **Versioning:** each save sends `baseVersion`. The server accepts it only if it matches the stored `version`, then increments `version`. Otherwise it returns `409` with the server copy. The client never silently overwrites newer server data.
+- **First-sync rules:**
+  - Server empty, local has data: upload local.
+  - Server has data, local is empty (new device): download server copy.
+  - Both have data and differ: show a choice, "Keep this device's copy", "Use the cloud copy", or "Merge" (merge adds items by ID and keeps the newer `completed` flag per video, by `completedAt`; for other differences this device's version is kept). Never choose for the user.
+- **Save timing:** debounce PUTs to one per 3 seconds after the last change. Also save on tab hide.
+- **Offline:** if a save fails, keep the local copy and retry with backoff. Show a small "Not saved to cloud yet" indicator.
+
+### 9.5 Security hygiene
+
+- **Rate limits:** auth endpoints 10 attempts per 15 minutes per IP and per passkey hash. `create-order` 20 per hour per account. Use in-memory limits; do not store IP addresses in the database.
+- **Transport:** HTTPS only (Caddy, as in the README). Set `Strict-Transport-Security`, keep the existing `Referrer-Policy` and `nosniff` headers.
+- **CSRF:** cookie routes accept only `application/json` bodies and `SameSite=Strict`. The webhook route is protected by signature, not cookie.
+- **Logs:** never log tokens, session cookies, signatures or full request bodies. Log event IDs, route names and status codes only.
+- **Secrets:** all secrets come from environment variables. `.env` is git-ignored. Provide `.env.example` with placeholder values only.
+- **Backups:** nightly copy of the database file to a separate location; document restore in the README.
+- **Dependencies:** run `npm audit` before each release.
+
+### 9.6 Owner role
+
+- The owner account is set up once by the operator. Its token hash is supplied as `OWNER_TOKEN_HASH`, so no owner token is stored in the repo.
+- The owner may use the own-file features in section 2B: files in `./media/`, and direct URLs. These routes are `403` to customers. Once `OWNER_TOKEN_HASH` is set they are `401` to visitors without a login; without it, visitors keep the free-mode access.
+- **Dropped:** the earlier idea of downloading YouTube `.mp4` files into `./cache/` is not part of this spec. It would fetch video from YouTube on the server, which section 2 rules out and which puts accounts at risk. If the operator wants offline lessons, they must supply their own video files.
+
+### 9.7 Acceptance criteria
+
+- A new user can create a passkey, save it through the one-time step, and log in on a second browser with it.
+- Without a confirmed payment, `GET /api/curriculum` returns `402`.
+- A test payment (Razorpay test mode) activates premium through the webhook. Replaying the same webhook event changes nothing.
+- A forged webhook signature returns `401` and changes nothing.
+- Two devices editing at once: the second save gets `409` and the user is offered the choice in 9.4. No data is lost.
+- Sending a payload over 512 KB, or an own-file source, is rejected.
+- Logs contain no tokens, cookies or signatures (grep the log file to confirm).
+- Free mode still works with the server offline.
+- The README documents every environment variable, the Razorpay webhook URL to configure in the dashboard, and the data-deletion route.
+
+### 9.8 Tracking
+
+Add these as tasks T21 onwards in `tasks.md`, one per subsection, and mark them done only after the acceptance criteria in 9.7 pass.

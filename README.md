@@ -4,7 +4,7 @@ A distraction-free video player for kids. Parents choose every lesson; there are
 
 ## Run
 
-Needs Node 22 or newer.
+Needs Node 22.18 or newer.
 
 ```bash
 npm install
@@ -30,7 +30,7 @@ learn.example.com {
 }
 ```
 
-To keep it running, create `/etc/systemd/system/learning-room.service`, then `systemctl enable --now learning-room`:
+Settings go in `.env`: copy `.env.example`, fill it in, and `chmod 600 .env`. To keep the app running, create `/etc/systemd/system/learning-room.service`, then `systemctl enable --now learning-room`:
 
 ```ini
 [Unit]
@@ -40,8 +40,7 @@ After=network.target
 [Service]
 WorkingDirectory=/opt/learning-room
 ExecStart=/usr/bin/node server/index.js
-Environment=PORT=3001 HOST=127.0.0.1
-Environment=APP_PASSWORD=choose-one
+EnvironmentFile=/opt/learning-room/.env
 User=www-data
 Restart=on-failure
 
@@ -55,6 +54,55 @@ WantedBy=multi-user.target
 | `HOST` | 0.0.0.0 | Listen address |
 | `APP_PASSWORD` | none | Password for the whole site (any user name) |
 | `MEDIA_DIR` | `./media` | Folder of your own videos |
+| `SERVER_PEPPER` | none | Turns on accounts and cloud sync. At least 32 characters; `openssl rand -hex 32`. Changing it makes every passkey and session invalid |
+| `DB_FILE` | `./data/learning-room.db` | SQLite database. The service user must be able to write to its folder |
+| `OWNER_TOKEN_HASH` | none | Hash of the owner passkey, from `npm run owner-passkey` |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | none | API keys from the Razorpay dashboard |
+| `RAZORPAY_WEBHOOK_SECRET` | none | The secret you choose when adding the webhook (not the key secret) |
+| `PREMIUM_PRICE_PAISE` | none | One-time price in paise; `49900` is ₹499 |
+| `BACKUP_DIR`, `BACKUP_DAYS` | none, 14 | Where `npm run backup` writes, and how long copies are kept |
+
+## Accounts and cloud sync (optional)
+
+Without `SERVER_PEPPER` there are no accounts and nothing is stored on the server. With it, Parent Mode gets an "Account and cloud sync" section. Accounts work only over HTTPS (or on localhost).
+
+- **Passkeys.** A customer gets one random passkey and gives no email, phone or name. The server keeps only a keyed hash, so a lost passkey cannot be recovered.
+- **What is stored.** Folders, YouTube IDs, notes and progress. The PIN and other settings stay on each device.
+- **Two devices changed at once.** The parent is asked in Parent Mode: merge, keep this device's copy, or use the cloud copy.
+
+### Owner
+
+```bash
+npm run owner-passkey        # after setting SERVER_PEPPER; prints a passkey and its hash
+```
+
+Put the hash in `.env` and restart. The owner syncs without paying and may use `media/` files and direct links.
+
+**Setting `OWNER_TOKEN_HASH` closes `media/` to everyone else**, so a child's device must be logged in as the owner to play your own files. Without it, visitors who are not logged in can open them, as in the free mode. Logged-in customers never can.
+
+### Razorpay
+
+1. Set the four Razorpay variables. Start with test-mode keys.
+2. In the dashboard, add a webhook to `https://learn.example.com/api/billing/webhook` with the same secret and the events `order.paid`, `payment.captured`, `refund.processed` and `payment.dispute.created`.
+3. Pay once in test mode and check the log for `webhook … applied`.
+
+Premium starts as soon as checkout succeeds, but lapses after 72 hours if the webhook has not confirmed it, so a wrong webhook address will cut off paying customers. Any refund, including a partial one, ends premium.
+
+### Deleting an account
+
+Parent Mode → Delete account, or `DELETE /api/account` with the session cookie and `Content-Type: application/json`. This removes the account, its curriculum and its sessions. Payment records (Razorpay IDs, amount, status) are kept for tax purposes. Backups still hold the deleted data until they expire after `BACKUP_DAYS`.
+
+### Backups
+
+Set `BACKUP_DIR` to another disk or a mounted remote, then add a nightly line to the service user's crontab:
+
+```
+15 3 * * * cd /opt/learning-room && npm run -s backup
+```
+
+To restore: stop the service, delete `learning-room.db-wal` and `learning-room.db-shm` beside the database, copy the backup over `learning-room.db`, start the service. Keep a copy of `SERVER_PEPPER` somewhere else too: without it the passkeys in a backup are useless.
+
+Run `npm audit` before each release.
 
 ## Your own videos
 
@@ -62,7 +110,7 @@ Copy `.mp4` or `.webm` files into `media/` (for example with `scp`), then add th
 
 ## What to know
 
-- **Data lives in the browser.** Each device has its own curriculum and progress. To copy a curriculum to another device, use Export then Import.
+- **Data lives in the browser** unless cloud sync is on. Each device has its own curriculum and progress. To copy a curriculum to another device, use Export then Import.
 - **The PIN only deters children.** It is stored in the browser. Use `APP_PASSWORD` to keep strangers out.
 - **Ads.** YouTube may show ads inside an embedded video, and no embed can remove them. Clicks are blocked, so an ad plays to its end. The "Use this browser's YouTube sign-in" setting can avoid them for Premium accounts.
 - **Terms.** Cropping and covering the YouTube player goes against YouTube's embedded-player rules. YouTube could change the player in a way that breaks the crop, or act against a site that does this. Your own files have neither problem.

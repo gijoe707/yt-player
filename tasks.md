@@ -35,3 +35,13 @@ Source: `master-prompt.md`. `[x]` = done and verified.
 - [ ] T18 Seek, replay and resume on a YouTube lesson in a normal browser. Automated Chrome stalls or errors after a seek, also with a bare YouTube embed.
 - [ ] T19 Try on the kid's tablet (especially iPad: tap-to-start and no native fullscreen on iPhone)
 - [ ] T20 Deploy to the VPS and check playback and ads from there
+
+## Premium cloud sync (master-prompt section 9)
+- [x] T21 Passkey accounts: 256-bit token, HMAC storage, one-time save screen, session cookie, rotation, account deletion (9.1)
+- [ ] T22 Razorpay payments: create order, verify signature, idempotent webhook, refund and dispute handling (9.2). Built; tests and a browser run pass with a stand-in for Razorpay. Open until T28.
+- [x] T23 Server database and API: tables, endpoints, status codes (9.3)
+- [x] T24 Curriculum sync: schema validation, size limits, YouTube-only sources, version conflicts, first-sync choice, offline retry (9.4)
+- [x] T25 Security hygiene: rate limits, HTTPS headers, CSRF guard, log redaction, secrets, backups, npm audit (9.5)
+- [x] T26 Owner role: `OWNER_TOKEN_HASH`, own-file routes restricted to owner (9.6)
+- [ ] T27 Acceptance criteria from 9.7 all pass, README documents env vars, webhook URL and data deletion (9.7). README done and every criterion passes except a real test-mode payment. Open until T28.
+- [ ] T28 Needs a person: make one payment with Razorpay test-mode keys on the HTTPS site, then a refund, and check the webhook in the log

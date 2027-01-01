@@ -11,6 +11,8 @@ export interface VideoNode {
   trimStart?: number;
   trimEnd?: number;
   completed: boolean;
+  /** When `completed` last changed (ms), so a merge can keep the newer one. */
+  completedAt?: number;
   /** Last watched position, for resume and the "in progress" marker. */
   position?: number;
 }
@@ -109,10 +111,51 @@ export function neighbours(nodes: CurriculumNode[], id: string): { prev?: VideoN
   return i < 0 ? {} : { prev: siblings[i - 1], next: siblings[i + 1] };
 }
 
+/** Fields for marking a lesson done or not done. */
+export const setCompleted = (v: VideoNode, completed: boolean): Partial<VideoNode> => ({
+  completed,
+  completedAt: v.completed === completed ? v.completedAt : Date.now(),
+  position: undefined,
+});
+
 export function resetProgress(nodes: CurriculumNode[]): CurriculumNode[] {
   return nodes.map((n) =>
-    isGroup(n) ? { ...n, children: resetProgress(n.children) } : { ...n, completed: false, position: undefined },
+    isGroup(n) ? { ...n, children: resetProgress(n.children) } : { ...n, ...setCompleted(n, false) },
   );
+}
+
+/**
+ * Keeps everything in `local` and adds what only `cloud` has, matched by id.
+ * For a video in both, the more recent `completed` wins; with equal or no dates, "completed" wins.
+ */
+export function mergeNodes(local: CurriculumNode[], cloud: CurriculumNode[]): CurriculumNode[] {
+  const index = (nodes: CurriculumNode[], map = new Map<string, CurriculumNode>()) => {
+    for (const n of nodes) {
+      map.set(n.id, n);
+      if (isGroup(n)) index(n.children, map);
+    }
+    return map;
+  };
+  const inLocal = index(local);
+  const inCloud = index(cloud);
+
+  const onlyCloud = (nodes: CurriculumNode[]): CurriculumNode[] =>
+    nodes
+      .filter((n) => !inLocal.has(n.id))
+      .map((n) => (isGroup(n) ? { ...n, children: onlyCloud(n.children) } : n));
+
+  const merge = (nodes: CurriculumNode[]): CurriculumNode[] =>
+    nodes.map((n) => {
+      const other = inCloud.get(n.id);
+      if (isGroup(n)) return { ...n, children: [...merge(n.children), ...(other && isGroup(other) ? onlyCloud(other.children) : [])] };
+      if (other?.type !== 'video') return n;
+      const mine = n.completedAt ?? 0;
+      const theirs = other.completedAt ?? 0;
+      const winner = theirs > mine || (theirs === mine && other.completed) ? other : n;
+      return { ...n, completed: winner.completed, completedAt: winner.completedAt, position: winner.completed ? undefined : n.position };
+    });
+
+  return [...merge(local), ...onlyCloud(cloud)];
 }
 
 export const isSafeSrc = (src: string): boolean => /^(\/media\/|https?:\/\/)/i.test(src);
@@ -147,6 +190,7 @@ function parseNode(raw: unknown, seen: Set<string>): CurriculumNode {
     trimEnd: optionalNumber(r.trimEnd),
     position: optionalNumber(r.position),
     completed: r.completed === true,
+    completedAt: optionalNumber(r.completedAt),
   };
 }
 

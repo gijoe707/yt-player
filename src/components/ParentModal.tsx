@@ -16,15 +16,18 @@ import {
   updateNode,
   type VideoNode,
 } from '../types/curriculum';
+import type { Cloud } from '../useCloud';
 import { fetchVideoInfo, parseYouTubeId } from '../utils/youtube';
+import AccountPanel from './AccountPanel';
 
 interface Props {
   data: AppData;
   setData(change: (d: AppData) => AppData): void;
+  cloud: Cloud;
   onClose(): void;
 }
 
-export default function ParentModal({ data, setData, onClose }: Props) {
+export default function ParentModal({ data, setData, cloud, onClose }: Props) {
   const [unlocked, setUnlocked] = useState(false);
 
   return (
@@ -36,7 +39,7 @@ export default function ParentModal({ data, setData, onClose }: Props) {
             <X />
           </button>
         </div>
-        {unlocked ? <Dashboard data={data} setData={setData} /> : <PinGate pin={data.settings.pin} onUnlock={() => setUnlocked(true)} />}
+        {unlocked ? <Dashboard data={data} setData={setData} cloud={cloud} /> : <PinGate pin={data.settings.pin} onUnlock={() => setUnlocked(true)} />}
       </div>
     </div>
   );
@@ -77,7 +80,7 @@ function PinGate({ pin, onUnlock }: { pin: string; onUnlock(): void }) {
   );
 }
 
-function Dashboard({ data, setData }: Pick<Props, 'data' | 'setData'>) {
+function Dashboard({ data, setData, cloud }: Omit<Props, 'onClose'>) {
   const [targetId, setTargetId] = useState<string | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
   const setNodes = (change: (n: CurriculumNode[]) => CurriculumNode[]) => setData((d) => ({ ...d, nodes: change(d.nodes) }));
@@ -178,6 +181,7 @@ function Dashboard({ data, setData }: Pick<Props, 'data' | 'setData'>) {
         <AddPanel
           key={target.id}
           target={target}
+          ownFiles={cloud.info?.ownFiles ?? true}
           onAddGroup={(type) => addGroup(type, target.id)}
           onAdd={(videos) => setNodes((n) => addNodes(n, target.id, videos))}
           onClose={() => setTargetId(null)}
@@ -188,6 +192,7 @@ function Dashboard({ data, setData }: Pick<Props, 'data' | 'setData'>) {
         </p>
       )}
 
+      <AccountPanel cloud={cloud} nodes={data.nodes} />
       <SettingsPanel data={data} setData={setData} />
     </div>
   );
@@ -216,12 +221,14 @@ function VideoDetails({ video, onChange }: { video: VideoNode; onChange(patch: P
 
 interface AddProps {
   target: GroupNode;
+  /** False where the server keeps video files and direct links for its owner. */
+  ownFiles: boolean;
   onAddGroup(type: 'folder' | 'playlist'): void;
   onAdd(videos: VideoNode[]): void;
   onClose(): void;
 }
 
-function AddPanel({ target, onAddGroup, onAdd, onClose }: AddProps) {
+function AddPanel({ target, ownFiles, onAddGroup, onAdd, onClose }: AddProps) {
   const [links, setLinks] = useState('');
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<string[]>([]);
@@ -229,10 +236,11 @@ function AddPanel({ target, onAddGroup, onAdd, onClose }: AddProps) {
   const [url, setUrl] = useState('');
 
   useEffect(() => {
+    if (!ownFiles) return;
     fetch('/api/media')
       .then((r) => (r.ok ? r.json() : []))
       .then(setFiles, () => setFiles([]));
-  }, []);
+  }, [ownFiles]);
 
   async function addLinks() {
     setBusy(true);
@@ -296,33 +304,37 @@ function AddPanel({ target, onAddGroup, onAdd, onClose }: AddProps) {
         {busy ? 'Looking up…' : 'Add videos'}
       </button>
 
-      <p className="mt-3 text-sm font-semibold">Your own video files (no YouTube, no ads)</p>
-      {files.length ? (
-        <select aria-label="File from media folder" className="field mt-1 w-full" value="" onChange={(e) => e.target.value && addFile(e.target.value)}>
-          <option value="">Pick a file from the server's media folder…</option>
-          {files.map((f) => (
-            <option key={f.url} value={f.url}>
-              {f.name}
-            </option>
-          ))}
-        </select>
-      ) : (
-        <p className="text-xs text-slate-500">The server's media folder is empty. Copy .mp4 files into it to list them here.</p>
+      {ownFiles && (
+        <>
+          <p className="mt-3 text-sm font-semibold">Your own video files (no YouTube, no ads)</p>
+          {files.length ? (
+            <select aria-label="File from media folder" className="field mt-1 w-full" value="" onChange={(e) => e.target.value && addFile(e.target.value)}>
+              <option value="">Pick a file from the server's media folder…</option>
+              {files.map((f) => (
+                <option key={f.url} value={f.url}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <p className="text-xs text-slate-500">The server's media folder is empty. Copy .mp4 files into it to list them here.</p>
+          )}
+          <form
+            className="mt-2 flex gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!isSafeSrc(url.trim())) return setReport(['Enter a link that starts with http://, https:// or /media/']);
+              addFile(url.trim());
+              setUrl('');
+            }}
+          >
+            <input aria-label="Direct video file link" placeholder="or a direct link to a video file" className="field flex-1" value={url} onChange={(e) => setUrl(e.target.value)} />
+            <button className="btn" disabled={!url.trim()}>
+              Add
+            </button>
+          </form>
+        </>
       )}
-      <form
-        className="mt-2 flex gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!isSafeSrc(url.trim())) return setReport(['Enter a link that starts with http://, https:// or /media/']);
-          addFile(url.trim());
-          setUrl('');
-        }}
-      >
-        <input aria-label="Direct video file link" placeholder="or a direct link to a video file" className="field flex-1" value={url} onChange={(e) => setUrl(e.target.value)} />
-        <button className="btn" disabled={!url.trim()}>
-          Add
-        </button>
-      </form>
 
       {report.length > 0 && (
         <ul role="status" className="mt-2 text-sm text-slate-600">

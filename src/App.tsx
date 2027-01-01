@@ -1,9 +1,10 @@
-import { CheckCircle2, ChevronRight, Circle, GraduationCap, Lock, PanelLeft } from 'lucide-react';
+import { CheckCircle2, CloudOff, ChevronRight, Circle, GraduationCap, Lock, PanelLeft } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import ParentModal from './components/ParentModal';
 import Sidebar from './components/Sidebar';
 import VideoPlayer from './components/VideoPlayer';
 import { starterData } from './starter';
+import { useCloud } from './useCloud';
 import {
   type AppData,
   type CurriculumNode,
@@ -12,6 +13,7 @@ import {
   listVideos,
   neighbours,
   parseAppData,
+  setCompleted,
   updateNode,
   type VideoNode,
 } from './types/curriculum';
@@ -56,6 +58,9 @@ export default function App() {
     return () => window.removeEventListener('storage', sync);
   }, [data]);
 
+  const replaceNodes = useCallback((nodes: CurriculumNode[]) => setData((d) => ({ ...d, nodes })), []);
+  const cloud = useCloud(data.nodes, replaceNodes);
+
   const path = selectedId ? findPath(data.nodes, selectedId) : [];
   const node = path.at(-1);
   const { prev, next } = node?.type === 'video' ? neighbours(data.nodes, node.id) : {};
@@ -81,6 +86,11 @@ export default function App() {
           <GraduationCap className="text-accent" /> Learning Room
         </button>
         <span className="flex-1" />
+        {cloud.unsaved && (
+          <span role="status" className="flex items-center gap-1 text-xs text-slate-500" title="Not saved to cloud yet">
+            <CloudOff size={14} /> <span className="max-sm:sr-only">Not saved to cloud yet</span>
+          </span>
+        )}
         <button className="icon-btn gap-1 text-sm text-slate-500" onClick={() => setParent(true)}>
           <Lock size={16} /> Parent Mode
         </button>
@@ -132,7 +142,7 @@ export default function App() {
                     hasNext={!!next}
                     onNext={() => next && select(next.id)}
                     onProgress={(id, position, duration) => patchVideo(id, () => ({ position, duration: duration || undefined }))}
-                    onComplete={(id) => patchVideo(id, () => ({ completed: true, position: undefined }))}
+                    onComplete={(id) => patchVideo(id, (v) => setCompleted(v, true))}
                   />
                 )}
                 <div className="mt-4 rounded-xl bg-white p-4 shadow-sm">
@@ -141,7 +151,7 @@ export default function App() {
                     <button
                       className={`btn ${node.completed ? 'border-done text-done' : ''}`}
                       aria-pressed={node.completed}
-                      onClick={() => patchVideo(node.id, (v) => ({ completed: !v.completed, position: undefined }))}
+                      onClick={() => patchVideo(node.id, (v) => setCompleted(v, !v.completed))}
                     >
                       {node.completed ? <CheckCircle2 size={16} /> : <Circle size={16} />}
                       {node.completed ? 'Completed' : 'Mark as Completed'}
@@ -165,7 +175,7 @@ export default function App() {
         </main>
       </div>
 
-      {parent && <ParentModal data={data} setData={setData} onClose={() => setParent(false)} />}
+      {parent && <ParentModal data={data} setData={setData} cloud={cloud} onClose={() => setParent(false)} />}
     </div>
   );
 }

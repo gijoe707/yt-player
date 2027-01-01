@@ -1,0 +1,101 @@
+import express from 'express';
+import { existsSync, mkdirSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
+import path from 'node:path';
+import { safeEqual, sha256 } from './crypto.js';
+import { createPremium } from './premium.js';
+
+const VIDEO_EXT = /\.(mp4|m4v|webm)$/i;
+const PREMIUM_ROUTES = ['/auth', '/account', '/billing', '/curriculum'];
+
+/** Without a db the premium routes do not exist and the app is the free, local-only one. */
+export function createApp({ appPassword, mediaDir, distDir, db, log = console.log, ...premiumOptions }) {
+  mkdirSync(mediaDir, { recursive: true });
+  const app = express();
+  app.disable('x-powered-by');
+  // Believe X-Forwarded-* only from a proxy on this machine.
+  app.set('trust proxy', 'loopback');
+
+  app.use((req, res, next) => {
+    res.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.set('X-Content-Type-Options', 'nosniff');
+    if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000');
+    next();
+  });
+
+  if (appPassword) {
+    const expected = sha256(appPassword);
+    app.use((req, res, next) => {
+      // Razorpay cannot send the site password; this route checks its own signature.
+      if (db && req.method === 'POST' && req.path === '/api/billing/webhook') return next();
+      const [scheme, token] = (req.headers.authorization || '').split(' ');
+      if (scheme === 'Basic' && token) {
+        // Any user name is accepted; only the password is checked.
+        const decoded = Buffer.from(token, 'base64').toString();
+        if (safeEqual(sha256(decoded.slice(decoded.indexOf(':') + 1)), expected)) return next();
+      }
+      res.set('WWW-Authenticate', 'Basic realm="Learning Room"').status(401).send('Password required');
+    });
+  }
+
+  app.get('/api/info/:youtubeId', async (req, res) => {
+    const { youtubeId } = req.params;
+    if (!/^[\w-]{11}$/.test(youtubeId)) return res.status(400).json({ error: 'Not a YouTube video ID' });
+
+    const watch = encodeURIComponent(`https://www.youtube.com/watch?v=${youtubeId}`);
+    try {
+      const r = await fetch(`https://www.youtube.com/oembed?format=json&url=${watch}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (r.status === 401 || r.status === 403) {
+        return res.status(422).json({ error: 'This video is private or does not allow embedding' });
+      }
+      if (r.status === 400 || r.status === 404) return res.status(404).json({ error: 'Video not found' });
+      if (!r.ok) return res.status(502).json({ error: `YouTube answered ${r.status}` });
+      const data = await r.json();
+      res.json({ title: data.title, author: data.author_name, thumbnail: data.thumbnail_url });
+    } catch {
+      res.status(502).json({ error: 'Could not reach YouTube' });
+    }
+  });
+
+  const premium = db ? createPremium({ db, log, ...premiumOptions }) : null;
+  const ownFilesOnly = premium ? premium.ownFilesOnly : (_req, _res, next) => next();
+
+  app.get('/api/media', ownFilesOnly, async (_req, res) => {
+    const entries = await readdir(mediaDir, { withFileTypes: true });
+    res.json(
+      entries
+        .filter((e) => e.isFile() && VIDEO_EXT.test(e.name))
+        .map((e) => ({ name: e.name, url: `/media/${encodeURIComponent(e.name)}` }))
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })),
+    );
+  });
+
+  if (premium) {
+    app.use('/api', (req, res, next) =>
+      PREMIUM_ROUTES.some((p) => req.path === p || req.path.startsWith(`${p}/`)) ? premium.router(req, res, next) : next(),
+    );
+  } else {
+    app.get('/api/account', (_req, res) => res.json({ enabled: false, account: null, ownFiles: true, pricePaise: null }));
+  }
+
+  app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
+
+  // express.static answers Range requests, which seeking needs.
+  app.use('/media', ownFilesOnly, express.static(mediaDir, { index: false, fallthrough: false }));
+
+  if (existsSync(distDir)) app.use(express.static(distDir));
+
+  app.use((err, req, res, _next) => {
+    const status = err.status || 500;
+    // Parser messages can quote the request body, so only our own faults are logged in full.
+    if (status >= 500) log(`error on ${req.method} ${path.posix.normalize(req.path)}: ${err.stack}`);
+    const message =
+      status === 413 ? 'Too large' : status === 404 ? 'Not found' : status === 403 ? 'Forbidden' : status < 500 ? 'Bad request' : 'Server error';
+    if (req.originalUrl.startsWith('/api')) res.status(status).json({ error: message });
+    else res.status(status).send(message);
+  });
+
+  return app;
+}

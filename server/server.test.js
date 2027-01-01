@@ -1,0 +1,412 @@
+import { createHmac } from 'node:crypto';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createApp } from './app.js';
+import { readConfig } from './config.js';
+import { hmac, newPasskey, normalisePasskey } from './crypto.js';
+import { openDb } from './db.js';
+import { createLimiter, ipKey } from './rateLimit.js';
+
+const pepper = 'p'.repeat(32);
+const billing = { keyId: 'rzp_test_x', keySecret: 'key-secret', webhookSecret: 'hook-secret', pricePaise: 49900 };
+const HOUR = 3_600_000;
+const open = [];
+
+afterEach(() => {
+  for (const close of open.splice(0)) close();
+});
+
+async function setup(options = {}) {
+  const mediaDir = mkdtempSync(path.join(tmpdir(), 'lr-'));
+  writeFileSync(path.join(mediaDir, 'a.mp4'), '0123456789');
+  const db = options.db === undefined ? openDb(':memory:') : options.db;
+  const logs = [];
+  const orders = [];
+  const clock = { now: 1_800_000_000_000 };
+  const app = createApp({
+    mediaDir,
+    distDir: path.join(mediaDir, 'none'),
+    pepper,
+    billing,
+    log: (l) => logs.push(l),
+    now: () => clock.now,
+    fetch: async (_url, init) => {
+      orders.push(JSON.parse(init.body));
+      return Response.json({ id: `order_${orders.length}` });
+    },
+    ...options,
+    db,
+  });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  open.push(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let ip = 0;
+
+  /** One browser: keeps its cookie, and has its own address so that rate limits stay out of the way. */
+  const browser = (address = `10.0.0.${++ip}`) => {
+    const jar = { cookie: '' };
+    const send = async (method, url, body, headers = {}) => {
+      const res = await fetch(base + url, {
+        method,
+        headers: {
+          'X-Forwarded-For': address,
+          'X-Forwarded-Proto': 'https',
+          ...(method === 'GET' ? {} : { 'Content-Type': 'application/json' }),
+          ...(jar.cookie ? { Cookie: jar.cookie } : {}),
+          ...headers,
+        },
+        body: method === 'GET' ? undefined : typeof body === 'string' ? body : JSON.stringify(body ?? {}),
+      });
+      const set = res.headers.get('set-cookie');
+      if (set) jar.cookie = set.split(';')[0];
+      const text = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {}
+      return { status: res.status, body: json, text, headers: res.headers };
+    };
+    return { jar, get: (u, h) => send('GET', u, undefined, h), post: (u, b, h) => send('POST', u, b, h), put: (u, b) => send('PUT', u, b), del: (u) => send('DELETE', u) };
+  };
+
+  const hook = (event, { id = `evt_${Math.random()}`, signature } = {}) => {
+    const body = JSON.stringify(event);
+    return browser().post('/api/billing/webhook', body, {
+      'X-Razorpay-Event-Id': id,
+      'X-Razorpay-Signature': signature ?? createHmac('sha256', billing.webhookSecret).update(body).digest('hex'),
+    });
+  };
+
+  const customer = async ({ paid = false } = {}) => {
+    const b = browser();
+    const { body } = await b.post('/api/auth/create-passkey');
+    Object.assign(b, { passkey: body.passkey, id: body.id });
+    if (paid) {
+      const { body: order } = await b.post('/api/billing/create-order');
+      b.orderId = order.order_id;
+      await hook(captured(order.order_id));
+    }
+    return b;
+  };
+  return { db, logs, orders, clock, browser, hook, customer, base };
+}
+
+const payment = (order_id, extra) => ({ entity: { id: `pay_${order_id}`, order_id, amount: 49900, currency: 'INR', ...extra } });
+const captured = (orderId, extra) => ({ event: 'payment.captured', payload: { payment: payment(orderId, extra) } });
+const video = (id, extra) => ({ type: 'video', id, title: id, youtubeId: 'dQw4w9WgXcQ', completed: false, ...extra });
+const data = (...nodes) => ({ version: 1, nodes });
+const status = async (b) => (await b.get('/api/account')).body.account?.premium_status;
+
+describe('passkeys and sessions', () => {
+  it('makes 256-bit passkeys and accepts them typed loosely', () => {
+    const p = newPasskey();
+    expect(p).toMatch(/^([A-Z2-7]{4}-){12}[A-Z2-7]{4}$/);
+    expect(normalisePasskey(` ${p.toLowerCase().replaceAll('-', ' ')} `)).toBe(p.replaceAll('-', ''));
+    expect(normalisePasskey('short')).toBeNull();
+    expect(normalisePasskey({})).toBeNull();
+  });
+
+  it('logs in on a second browser and stores only hashes', async () => {
+    const { customer, browser, db } = await setup();
+    const a = await customer();
+    const b = browser();
+    const login = await b.post('/api/auth/login', { passkey: a.passkey });
+    expect(login.status).toBe(200);
+    expect(login.body).toEqual({ id: a.id, role: 'customer', premium_status: 'none' });
+    const cookie = login.headers.get('set-cookie');
+    for (const part of ['HttpOnly', 'Secure', 'SameSite=Strict', 'Path=/', 'Max-Age=2592000']) expect(cookie).toContain(part);
+
+    const dump = JSON.stringify([db.prepare('SELECT * FROM accounts').all(), db.prepare('SELECT * FROM sessions').all()]);
+    expect(dump).not.toContain(normalisePasskey(a.passkey));
+    expect(dump).not.toContain(b.jar.cookie.split('=')[1]);
+  });
+
+  it('refuses wrong passkeys, ends sessions on logout and after 30 days', async () => {
+    const { customer, browser, clock } = await setup();
+    expect((await browser().post('/api/auth/login', { passkey: newPasskey() })).status).toBe(401);
+    const a = await customer();
+    const old = a.jar.cookie;
+    expect((await a.post('/api/auth/logout')).status).toBe(200);
+    a.jar.cookie = old;
+    expect((await a.get('/api/curriculum')).status).toBe(401);
+    const b = await customer();
+    expect((await b.get('/api/curriculum')).status).toBe(402);
+    clock.now += 31 * 24 * HOUR;
+    expect((await b.get('/api/curriculum')).status).toBe(401);
+  });
+
+  it('rotation ends the old passkey and the other sessions', async () => {
+    const { customer, browser } = await setup();
+    const a = await customer();
+    const other = browser();
+    await other.post('/api/auth/login', { passkey: a.passkey });
+    const { body } = await a.post('/api/auth/rotate');
+    expect((await other.get('/api/curriculum')).status).toBe(401);
+    expect((await a.get('/api/curriculum')).status).toBe(402);
+    expect((await other.post('/api/auth/login', { passkey: a.passkey })).status).toBe(401);
+    expect((await other.post('/api/auth/login', { passkey: body.passkey })).status).toBe(200);
+  });
+
+  it('deletes the account but keeps payment records', async () => {
+    const { customer, db } = await setup();
+    const a = await customer({ paid: true });
+    await a.put('/api/curriculum', { baseVersion: 0, data: data(video('a')) });
+    const res = await a.del('/api/account');
+    expect(res.body.message).toMatch(/Payment records are kept/);
+    const count = (t) => db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+    expect([count('accounts'), count('sessions'), count('curricula'), count('payments')]).toEqual([0, 0, 0, 1]);
+    expect((await a.post('/api/auth/login', { passkey: a.passkey })).status).toBe(401);
+  });
+});
+
+describe('payments', () => {
+  it('creates an order with the server price and a short receipt', async () => {
+    const { customer, orders } = await setup();
+    const a = await customer();
+    const res = await a.post('/api/billing/create-order', { amount: 1 });
+    expect(res.body).toEqual({ order_id: 'order_1', key_id: 'rzp_test_x' });
+    expect(orders[0]).toMatchObject({ amount: 49900, currency: 'INR' });
+    expect(orders[0].receipt).toMatch(new RegExp(`^acct_${a.id}_\\d+$`));
+    expect(orders[0].receipt.length).toBeLessThanOrEqual(40);
+    expect((await a.get('/api/curriculum')).status).toBe(402);
+  });
+
+  it('activates through the webhook; a replay changes nothing', async () => {
+    const { customer, hook, db } = await setup();
+    const a = await customer();
+    await a.post('/api/billing/create-order');
+    expect((await hook(captured('order_1'), { id: 'evt_1' })).status).toBe(200);
+    expect(await status(a)).toBe('active');
+    const before = JSON.stringify(db.prepare('SELECT * FROM payments').all());
+    expect((await hook(captured('order_1'), { id: 'evt_1' })).status).toBe(200);
+    expect(JSON.stringify(db.prepare('SELECT * FROM payments').all())).toBe(before);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM webhook_events').get().n).toBe(1);
+  });
+
+  it('rejects forged webhooks and ignores wrong amounts and unknown orders', async () => {
+    const { customer, hook, db } = await setup();
+    const a = await customer();
+    await a.post('/api/billing/create-order');
+    expect((await hook(captured('order_1'), { signature: 'f'.repeat(64) })).status).toBe(401);
+    expect((await hook(captured('order_1'), { signature: '' })).status).toBe(401);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM webhook_events').get().n).toBe(0);
+    await hook(captured('order_1', { amount: 100 }));
+    expect((await hook(captured('order_other'))).status).toBe(200);
+    expect(await status(a)).toBe('none');
+  });
+
+  it('takes a checkout signature for 72 hours, then needs the webhook', async () => {
+    const { customer, clock, hook } = await setup();
+    const a = await customer();
+    const stranger = await customer();
+    await a.post('/api/billing/create-order');
+    const proof = (signature) => ({ razorpay_order_id: 'order_1', razorpay_payment_id: 'pay_1', razorpay_signature: signature });
+    const good = hmac(billing.keySecret, 'order_1|pay_1');
+    expect((await a.post('/api/billing/verify', proof('0'.repeat(64)))).status).toBe(400);
+    expect((await stranger.post('/api/billing/verify', proof(good))).status).toBe(400);
+    expect((await a.post('/api/billing/verify', proof(good))).body.premium_status).toBe('active');
+    clock.now += 73 * HOUR;
+    expect(await status(a)).toBe('none');
+    await hook(captured('order_1', { id: 'pay_1' }));
+    expect(await status(a)).toBe('active');
+  });
+
+  it.each([
+    ['refund.processed', 'refund'],
+    ['payment.dispute.created', 'dispute'],
+  ])('%s revokes premium, and a late capture does not restore it', async (event, key) => {
+    const { customer, hook } = await setup();
+    const a = await customer({ paid: true });
+    await hook({ event, payload: { [key]: { entity: { payment_id: `pay_${a.orderId}` } } } });
+    expect(await status(a)).toBe('revoked');
+    await hook({ event: 'order.paid', payload: captured(a.orderId).payload });
+    expect(await status(a)).toBe('revoked');
+    expect((await a.get('/api/curriculum')).status).toBe(402);
+    // Paying again works.
+    await a.post('/api/billing/create-order');
+    await hook(captured('order_2'));
+    expect(await status(a)).toBe('active');
+  });
+});
+
+describe('curriculum', () => {
+  it('saves, loads and refuses an outdated save', async () => {
+    const { customer, browser } = await setup();
+    const a = await customer({ paid: true });
+    const b = browser();
+    await b.post('/api/auth/login', { passkey: a.passkey });
+    expect((await a.get('/api/curriculum')).body).toEqual({ version: 0, updatedAt: null, data: null });
+    expect((await a.put('/api/curriculum', { baseVersion: 0, data: data(video('a')) })).body.version).toBe(1);
+    const late = await b.put('/api/curriculum', { baseVersion: 0, data: data(video('b')) });
+    expect(late.status).toBe(409);
+    expect(late.body).toMatchObject({ version: 1, data: data(video('a')) });
+    expect((await b.get('/api/curriculum')).body.data).toEqual(data(video('a')));
+  });
+
+  const nest = (depth) => (depth === 1 ? video('deep') : { type: 'folder', id: `f${depth}`, title: 'f', children: [nest(depth - 1)] });
+  it.each([
+    ['own file', data({ ...video('a'), youtubeId: undefined, src: '/media/a.mp4' }), 422],
+    ['direct URL', data({ ...video('a'), youtubeId: undefined, src: 'https://example.com/a.mp4' }), 422],
+    ['file beside a YouTube ID', data(video('a', { src: '/media/a.mp4' })), 422],
+    ['bad YouTube ID', data(video('a', { youtubeId: 'nope' })), 400],
+    ['unknown field', data(video('a', { extra: 1 })), 400],
+    ['settings with the PIN', { ...data(), settings: { pin: '1234' } }, 400],
+    ['long title', data(video('a', { title: 'x'.repeat(201) })), 400],
+    ['long notes', data(video('a', { description: 'x'.repeat(2001) })), 400],
+    ['too deep', data(nest(9)), 400],
+    ['too many', data(...Array.from({ length: 2001 }, (_, i) => video(`v${i}`))), 400],
+    ['repeated id', data(video('a'), video('a')), 400],
+    ['over 512 KB', data(...Array.from({ length: 300 }, (_, i) => video(`v${i}`, { description: 'x'.repeat(1900) }))), 413],
+    ['just over 512 KB', { ...data(), pad: 'x'.repeat(512 * 1024) }, 413],
+    ['not a curriculum', 'hello', 400],
+  ])('rejects %s', async (_name, payload, expected) => {
+    const { customer } = await setup();
+    const a = await customer({ paid: true });
+    expect((await a.put('/api/curriculum', { baseVersion: 0, data: payload })).status).toBe(expected);
+    expect((await a.get('/api/curriculum')).body.version).toBe(0);
+  });
+
+  it('accepts 8 levels and 2,000 items', async () => {
+    const { customer } = await setup();
+    const a = await customer({ paid: true });
+    expect((await a.put('/api/curriculum', { baseVersion: 0, data: data(nest(8)) })).status).toBe(200);
+    const many = data(...Array.from({ length: 2000 }, (_, i) => video(`v${i}`)));
+    expect((await a.put('/api/curriculum', { baseVersion: 1, data: many })).status).toBe(200);
+  });
+});
+
+describe('owner', () => {
+  const passkey = newPasskey();
+  const ownerTokenHash = hmac(pepper, normalisePasskey(passkey));
+
+  it('syncs without paying, may use files, and customers may not', async () => {
+    const { browser, customer } = await setup({ ownerTokenHash });
+    const owner = browser();
+    expect((await owner.post('/api/auth/login', { passkey })).body).toMatchObject({ role: 'owner', premium_status: 'active' });
+    const withFile = data({ type: 'video', id: 'a', title: 'a', src: '/media/a.mp4', completed: false });
+    expect((await owner.put('/api/curriculum', { baseVersion: 0, data: withFile })).status).toBe(200);
+    expect((await owner.get('/api/media')).body).toHaveLength(1);
+    expect((await owner.get('/media/a.mp4', { Range: 'bytes=0-3' })).status).toBe(206);
+    expect((await owner.post('/api/auth/rotate')).status).toBe(409);
+
+    const c = await customer({ paid: true });
+    expect((await c.get('/api/media')).status).toBe(403);
+    expect((await c.get('/media/a.mp4')).status).toBe(403);
+    expect((await browser().get('/media/a.mp4')).status).toBe(401);
+  });
+
+  it('changing or removing the hash locks the old passkey out but keeps the data', async () => {
+    const db = openDb(':memory:');
+    const first = await setup({ db, ownerTokenHash });
+    const owner = first.browser();
+    await owner.post('/api/auth/login', { passkey });
+    await owner.put('/api/curriculum', { baseVersion: 0, data: data(video('a')) });
+
+    const off = (await setup({ db })).browser();
+    off.jar.cookie = owner.jar.cookie;
+    expect((await off.get('/api/curriculum')).status).toBe(401);
+    expect((await off.post('/api/auth/login', { passkey })).status).toBe(401);
+
+    const next = newPasskey();
+    const again = (await setup({ db, ownerTokenHash: hmac(pepper, normalisePasskey(next)) })).browser();
+    await again.post('/api/auth/login', { passkey: next });
+    expect((await again.get('/api/curriculum')).body.version).toBe(1);
+  });
+});
+
+describe('free mode', () => {
+  it('without a database has no accounts and open files', async () => {
+    const { browser } = await setup({ db: null });
+    const b = browser();
+    expect((await b.get('/api/account')).body.enabled).toBe(false);
+    expect((await b.post('/api/auth/create-passkey')).status).toBe(404);
+    expect((await b.get('/api/media')).body).toHaveLength(1);
+  });
+  it('files stay open to visitors when there is no owner', async () => {
+    const { browser } = await setup();
+    expect((await browser().get('/media/a.mp4')).status).toBe(200);
+  });
+});
+
+describe('security', () => {
+  it('limits attempts per address', async () => {
+    const { browser, clock } = await setup();
+    const b = browser();
+    for (let i = 0; i < 10; i++) expect((await b.post('/api/auth/login', { passkey: newPasskey() })).status).toBe(401);
+    const blocked = await b.post('/api/auth/create-passkey');
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect((await browser().post('/api/auth/login', { passkey: newPasskey() })).status).toBe(401);
+    clock.now += HOUR / 4;
+    expect((await b.post('/api/auth/create-passkey')).status).toBe(201);
+  });
+
+  it('limits attempts per passkey across addresses, and orders per account', async () => {
+    const { browser, customer } = await setup();
+    const passkey = newPasskey();
+    for (let i = 0; i < 10; i++) expect((await browser().post('/api/auth/login', { passkey })).status).toBe(401);
+    expect((await browser().post('/api/auth/login', { passkey })).status).toBe(429);
+    const a = await customer();
+    for (let i = 0; i < 20; i++) expect((await a.post('/api/billing/create-order')).status).toBe(200);
+    expect((await a.post('/api/billing/create-order')).status).toBe(429);
+  });
+
+  it('counts an IPv6 /64 as one address', () => {
+    expect(ipKey('2001:db8:1:2:3:4:5:6')).toBe(ipKey('2001:db8:1:2::9'));
+    expect(ipKey('::ffff:1.2.3.4')).toBe('1.2.3.4');
+    const limit = createLimiter(1, 1000, () => 0);
+    expect([limit('a'), limit('a'), limit('b')]).toEqual([0, 1, 0]);
+  });
+
+  it('refuses form posts, plain HTTP and broken JSON', async () => {
+    const { customer, browser } = await setup();
+    const a = await customer();
+    expect((await a.post('/api/auth/logout', 'x=1', { 'Content-Type': 'application/x-www-form-urlencoded' })).status).toBe(415);
+    expect((await a.post('/api/auth/logout', '{}', { 'Content-Type': 'text/plain' })).status).toBe(415);
+    expect((await a.get('/api/curriculum')).status).toBe(402);
+    expect((await browser().post('/api/auth/create-passkey', {}, { 'X-Forwarded-Proto': 'http' })).status).toBe(400);
+    expect((await browser().post('/api/auth/login', '{"passkey":')).status).toBe(400);
+  });
+
+  it('sets the security headers', async () => {
+    const { browser } = await setup();
+    const { headers } = await browser().get('/api/account');
+    expect(headers.get('strict-transport-security')).toBeTruthy();
+    expect(headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
+    expect(headers.get('x-content-type-options')).toBe('nosniff');
+    expect(headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('APP_PASSWORD covers everything except the signed webhook', async () => {
+    const { browser, hook } = await setup({ appPassword: 'pw' });
+    expect((await browser().get('/api/account')).status).toBe(401);
+    expect((await hook(captured('order_x'))).status).toBe(200);
+    expect((await hook(captured('order_x'), { signature: 'bad' })).status).toBe(401);
+  });
+
+  it('logs no passkeys, cookies or signatures', async () => {
+    const { customer, hook, logs, browser } = await setup();
+    const a = await customer({ paid: true });
+    const signature = hmac(billing.keySecret, `${a.orderId}|pay_1`);
+    await a.post('/api/billing/verify', { razorpay_order_id: a.orderId, razorpay_payment_id: 'pay_1', razorpay_signature: signature });
+    await hook(captured(a.orderId), { signature: 'deadbeef'.repeat(8) });
+    await browser().post('/api/auth/login', `{"passkey":"${a.passkey}"`);
+    await a.post('/api/auth/login', { passkey: a.passkey });
+    const text = logs.join('\n');
+    expect(text).toContain('POST /api/auth/login 200');
+    for (const secret of [a.passkey, a.passkey.slice(0, 9), a.jar.cookie.split('=')[1], signature, 'deadbeef', 'key-secret', 'hook-secret', pepper]) {
+      expect(text).not.toContain(secret);
+    }
+  });
+
+  it('refuses a half-finished setup', () => {
+    expect(() => readConfig({ SERVER_PEPPER: 'short' })).toThrow(/32/);
+    expect(() => readConfig({ SERVER_PEPPER: pepper, RAZORPAY_KEY_ID: 'x' })).toThrow(/RAZORPAY_KEY_SECRET/);
+    expect(() => readConfig({ OWNER_TOKEN_HASH: 'a'.repeat(64) })).toThrow(/SERVER_PEPPER/);
+    expect(readConfig({}).billing).toBeNull();
+  });
+});
