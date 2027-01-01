@@ -12,6 +12,8 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY server ./server
 COPY scripts ./scripts
+# The server checks saved curricula with the same code as the browser.
+COPY src/types ./src/types
 COPY --from=build /app/dist ./dist
 # New named volumes take their ownership from these folders.
 RUN mkdir /data /backups && chown node:node /data /backups
