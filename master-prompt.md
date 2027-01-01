@@ -19,7 +19,7 @@ Each video is one of two kinds.
 **A. YouTube (embed).** Uses the official YouTube IFrame Player API in the viewer's browser, so playback comes from the viewer's own connection. Distractions are removed like this:
 
 - `controls=0`, `disablekb=1`, `fs=0`, `rel=0`, `iv_load_policy=3`, `playsinline=1`; `youtube-nocookie.com` by default.
-- The iframe is three times as tall as the visible 16:9 box and centred, so the title bar, logo and "More videos" shelf fall outside it.
+- The iframe is three times as tall as the visible 16:9 box and centred, so the title bar, logo and "More videos" shelf fall outside it. For a video narrower than 16:9 the iframe is narrowed to match, so nothing of the picture is cut off.
 - A shield covers the iframe, so nothing inside YouTube can be clicked or tapped.
 - An opaque cover hides the frame before the first play, while paused and after the end.
 - Optional per-video trim (start / end seconds) to cut intros and creator end-screen cards.
@@ -191,3 +191,78 @@ Status codes: `401` no or invalid session; `402` session valid but not premium; 
 ### 9.8 Tracking
 
 Add these as tasks T21 onwards in `tasks.md`, one per subsection, and mark them done only after the acceptance criteria in 9.7 pass.
+
+## 10. Android app
+
+A native Android client for the same accounts and server. Premium features depend on the account's status as held by the server, which is the only source of truth.
+
+### 10.0 Before writing code
+
+Read `server/premium.js`, `server/db.js`, `server/app.js`, `server/validate.js`, `src/utils/sync.ts`, `README.md` and `tasks.md`. Confirm that 10.1 still describes them, check the Play policy (10.7), then propose a plan, including the choices marked **decide**. **Wait for approval.**
+
+### 10.1 What exists today
+
+- **Sign-in:** a passkey (section 9.1). Login sets a `__Host-` session cookie that lasts 30 days. The server stores only HMACs.
+- **Premium:** `accounts.premium_status` (`none`, `active`, `revoked`), recomputed from `payments` on each request. The owner is always premium.
+- **Payment:** a one-time Razorpay order, not a subscription. A webhook-confirmed payment never expires; only a refund or dispute revokes it. A checkout signature without its webhook lapses after 72 hours.
+- **Expiry:** none is stored or returned. Do not invent a subscription period. **Decide** if the business model should change; that is separate work.
+- **Premium features:** cloud sync (`/api/curriculum`) only. Own files are tied to the owner role, not to payment.
+
+### 10.2 Server changes
+
+Each needs tests. The web app and existing tests must keep working.
+
+1. **Device tokens.** New table `device_tokens` (`id`, `account_id` with cascade delete, `token_hash` unique, `label`, `created_at`, `last_used_at`). The token is 256 random bits, stored as an HMAC with `SERVER_PEPPER`, shown to the app once, and revocable. **Decide** whether it expires after long disuse.
+2. **Routes.** `POST /api/auth/device` (passkey and label, returns a token; same rate limits as login), `GET /api/auth/devices`, `DELETE /api/auth/devices/:id` (a token may also revoke itself). The web Account panel lists devices and can remove them.
+3. **Header.** Send the token as `X-Device-Token`, not `Authorization`: `APP_PASSWORD` already uses `Authorization: Basic`, and the app must send both when it is set. The account lookup accepts either a session cookie or a device token, including on `/media`. A token that is sent but unknown answers `401`, so the app can tell "revoked" from "signed out".
+4. **Revocation.** Passkey rotation, account deletion (including the owner, whose account row stays) and a changed `OWNER_TOKEN_HASH` delete device tokens as they delete sessions.
+5. **Status.** `GET /api/entitlement` returns `{ accountId, role, premiumStatus, expiresAt, issuedAt }` signed by the server (Ed25519; private key in an environment variable, public key built into the app). `expiresAt` is `null` for a confirmed payment and `verified_at` + 72 h for an unconfirmed one.
+6. **Docs.** New variables in `.env.example` and `README.md`.
+
+### 10.3 App
+
+- Kotlin and Jetpack Compose, in `C:\Users\Reuben\Claude Workspace\yt-player-android`, outside this repo.
+- Server address in one build config value. HTTPS only; cleartext traffic disabled.
+- Sign in only, with an existing passkey. The app does not create accounts or take payment.
+- Device token (and `APP_PASSWORD`, if used) encrypted with an Android Keystore key and left out of backups.
+- Works without an account as the free, local-only app.
+- Child view as in sections 5 and 6: lesson tree, breadcrumbs, player, completion and progress. Never autoplay.
+- Parent area behind a PIN (section 7): add by search or link, build and reorder the curriculum, reset progress, back up and restore in the web app's JSON format, sign in and out. Search uses the server's `/api/youtube/*` and `/api/info` routes; the app calls no YouTube API itself.
+
+### 10.4 Premium and offline
+
+- Fetch the entitlement on launch, on resume and before each premium action. Verify its signature. Never decide premium from a flag the device can edit.
+- Offline: honour the last verified entitlement for up to `OFFLINE_GRACE_DAYS` (build config, default 7), never past `expiresAt`. A clock set back must not extend it: compare with `issuedAt`, the latest time seen and `elapsedRealtime`.
+- `401`, `402` or a signed `revoked` ends premium at once. A network error does not.
+- When premium lapses, keep all lessons and progress on the device and stop only cloud sync. Keep unsent changes so they can upload if premium returns.
+- Cloud sync needs the network, so during the offline period changes are only queued.
+
+### 10.5 Curriculum sync
+
+Port the behaviour of section 9.4 and `src/utils/sync.ts`, with the same tests: `baseVersion` and `409`, the three-way first-sync choice, the merge rules, debounced saves and retry. Send only the fields `server/validate.js` accepts (it rejects unknown ones). Settings and the PIN are never synced. Only the owner may sync own-file lessons.
+
+### 10.6 Playback
+
+It must match the web app (section 2A and `src/components/engines.tsx`).
+
+- YouTube: a WebView running the IFrame API, with the loader from the server's `/api/youtube-iframe-api.js` and the `youtube-nocookie.com` host. No request to `www.youtube.com` or `m.youtube.com`, which DNS may block.
+- Same hiding: frame three times the box height, shield, cover before play, when paused (if set) and at the end, custom controls.
+- No cropping: `/api/info/:id` returns `aspect`; narrow the frame when it is below 16:9.
+- Block every WebView navigation and new window away from the player page. No JavaScript bridge to anything beyond player control.
+- Give the page the server's origin as its base URL, or YouTube refuses to play (error 153).
+- Own files play with Media3.
+
+### 10.7 Google Play
+
+- The audience includes children: follow the Families policy. No ads, no analytics or tracking SDKs, no more data collected than sync needs.
+- Payment stays on the website. The app must not sell, link to or mention buying there unless current Play payments policy for the target countries allows it. **Check the current policy and report it before building any paywall screen.** **Decide** the target countries.
+- Also check current policy on embedded YouTube players in WebViews and on account deletion in apps that offer sign-in, and report the risks. Covering the player already goes against YouTube's embed terms (section 2), which may affect review.
+
+### 10.8 Done means
+
+- Server changes are tested; existing tests and the web app still work.
+- App tests cover active, expired (unconfirmed payment and offline period), revoked (device and passkey rotation), refunded and offline states, and clock rollback.
+- A debug APK builds, with a README on configuring and running it.
+- Playback checked on a real device or emulator, including a 4:3 video.
+- The report says plainly what could not be tested.
+- Tracked in `tasks.md`, T33 onwards.
