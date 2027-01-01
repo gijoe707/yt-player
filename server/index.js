@@ -60,6 +60,22 @@ app.get('/api/info/:youtubeId', async (req, res) => {
   }
 });
 
+// YouTube's player API loader, served from here so the app works where www.youtube.com is
+// blocked by DNS. The script it pulls in is redirected to youtube-nocookie.com, like the embed.
+app.get('/api/youtube-iframe-api.js', async (_req, res) => {
+  try {
+    const r = await fetch('https://www.youtube.com/iframe_api', { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(`YouTube answered ${r.status}`);
+    const loader = (await r.text()).replace(
+      /(scriptUrl\s*=\s*'https:\\?\/\\?\/www\.)youtube\.com/,
+      '$1youtube-nocookie.com',
+    );
+    res.set('Cache-Control', 'public, max-age=3600').type('text/javascript').send(loader);
+  } catch {
+    res.status(502).type('text/plain').send('Could not reach YouTube');
+  }
+});
+
 app.get('/api/media', async (_req, res) => {
   const entries = await readdir(mediaDir, { withFileTypes: true });
   res.json(
