@@ -9,12 +9,12 @@ const VIDEO_EXT = /\.(mp4|m4v|webm)$/i;
 const PREMIUM_ROUTES = ['/auth', '/account', '/billing', '/curriculum'];
 
 /** Without a db the premium routes do not exist and the app is the free, local-only one. */
-export function createApp({ appPassword, mediaDir, distDir, db, log = console.log, ...premiumOptions }) {
+export function createApp({ appPassword, mediaDir, distDir, db, trustProxy = 'loopback', log = console.log, ...premiumOptions }) {
   mkdirSync(mediaDir, { recursive: true });
   const app = express();
   app.disable('x-powered-by');
-  // Believe X-Forwarded-* only from a proxy on this machine.
-  app.set('trust proxy', 'loopback');
+  // By default only a proxy on this machine is believed.
+  app.set('trust proxy', trustProxy);
 
   app.use((req, res, next) => {
     res.set('Referrer-Policy', 'strict-origin-when-cross-origin');

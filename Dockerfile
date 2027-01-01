@@ -11,9 +11,12 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY server ./server
+COPY scripts ./scripts
 COPY --from=build /app/dist ./dist
+# New named volumes take their ownership from these folders.
+RUN mkdir /data /backups && chown node:node /data /backups
 USER node
 EXPOSE 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
-  CMD wget -qO /dev/null http://127.0.0.1:3001/ || exit 1
+  CMD node -e "fetch('http://127.0.0.1:3001/').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"
 CMD ["node", "server/index.js"]

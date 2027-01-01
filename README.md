@@ -52,6 +52,7 @@ WantedBy=multi-user.target
 |---|---|---|
 | `PORT` | 3001 | Listen port |
 | `HOST` | 0.0.0.0 | Listen address |
+| `TRUST_PROXY` | `loopback` | Proxies whose `X-Forwarded-*` headers are believed |
 | `APP_PASSWORD` | none | Password for the whole site (any user name) |
 | `MEDIA_DIR` | `./media` | Folder of your own videos |
 | `SERVER_PEPPER` | none | Turns on accounts and cloud sync. At least 32 characters; `openssl rand -hex 32`. Changing it makes every passkey and session invalid |
@@ -61,6 +62,41 @@ WantedBy=multi-user.target
 | `RAZORPAY_WEBHOOK_SECRET` | none | The secret you choose when adding the webhook (not the key secret) |
 | `PREMIUM_PRICE_PAISE` | none | One-time price in paise; `49900` is ₹499 |
 | `BACKUP_DIR`, `BACKUP_DAYS` | none, 14 | Where `npm run backup` writes, and how long copies are kept |
+
+## Deploy with Docker
+
+`docker-compose.yml` runs the app behind Nginx Proxy Manager, on its `npm_default` network, with no host port. It needs Docker Compose 2.24 or newer.
+
+```bash
+cp .env.example .env && chmod 600 .env   # fill in what you need
+docker compose up -d --build
+```
+
+In Nginx Proxy Manager, add a proxy host to `http://yt-player:3001` with an SSL certificate. Accounts need HTTPS.
+
+To turn on sync, set `SERVER_PEPPER` in `.env` and run `docker compose up -d`. Then make the owner passkey, put the printed hash in `.env` as `OWNER_TOKEN_HASH`, and run `docker compose up -d` again:
+
+```bash
+docker compose exec yt-player npm run owner-passkey
+```
+
+The database is in the `data` volume. `docker compose down` keeps it; `docker compose down -v` deletes it.
+
+Back up with a nightly line in the host's crontab:
+
+```
+15 3 * * * cd /path/to/yt-player && docker compose exec -T yt-player npm run -s backup
+```
+
+The `backups` volume is on the same disk as the database, so copy it elsewhere too (`docker compose cp yt-player:/backups ./backups-copy`), or mount another disk at `/backups` that user ID 1000 can write to.
+
+To restore a backup (replace `FILE` with its name):
+
+```bash
+docker compose stop
+docker compose run --rm yt-player sh -c 'rm -f /data/learning-room.db-wal /data/learning-room.db-shm && cp /backups/FILE /data/learning-room.db'
+docker compose up -d
+```
 
 ## Accounts and cloud sync (optional)
 

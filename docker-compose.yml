@@ -6,11 +6,30 @@ services:
     restart: unless-stopped
     init: true
     # No host port: reached only through Nginx Proxy Manager (learn.bharathi.app).
+    # Secrets and settings (SERVER_PEPPER, OWNER_TOKEN_HASH, Razorpay, APP_PASSWORD).
+    env_file:
+      - path: .env
+        required: false
+    # These win over .env, whose HOST and paths are meant for running without Docker.
+    environment:
+      PORT: 3001
+      HOST: 0.0.0.0
+      MEDIA_DIR: /media
+      DB_FILE: /data/learning-room.db
+      BACKUP_DIR: /backups
+      # Nginx Proxy Manager reaches the app from a private Docker address.
+      TRUST_PROXY: loopback, uniquelocal
     volumes:
       - ./media:/media:ro
+      - data:/data
+      - backups:/backups
     networks:
       - npm_default
 
 networks:
   npm_default:
     external: true
+
+volumes:
+  data:
+  backups:

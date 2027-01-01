@@ -11,6 +11,8 @@ export function readConfig(env = process.env) {
     distDir: path.join(root, 'dist'),
     dbFile: env.DB_FILE || path.join(root, 'data', 'learning-room.db'),
     pepper: env.SERVER_PEPPER || '',
+    // Which proxies' X-Forwarded-* headers to believe, in Express's "trust proxy" syntax.
+    trustProxy: env.TRUST_PROXY || 'loopback',
     ownerTokenHash: (env.OWNER_TOKEN_HASH || '').toLowerCase(),
     billing: null,
   };

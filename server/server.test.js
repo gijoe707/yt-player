@@ -410,3 +410,17 @@ describe('security', () => {
     expect(readConfig({}).billing).toBeNull();
   });
 });
+
+describe('TRUST_PROXY', () => {
+  const trusts = (env, address) => {
+    const { trustProxy, mediaDir } = readConfig(env);
+    return createApp({ mediaDir: path.join(tmpdir(), 'lr-proxy'), distDir: mediaDir, trustProxy }).get('trust proxy fn')(address, 0);
+  };
+
+  it('believes only this machine by default, and Docker networks when told to', () => {
+    expect(trusts({}, '127.0.0.1')).toBe(true);
+    expect(trusts({}, '172.18.0.2')).toBe(false);
+    expect(trusts({ TRUST_PROXY: 'loopback, uniquelocal' }, '172.18.0.2')).toBe(true);
+    expect(trusts({ TRUST_PROXY: 'loopback, uniquelocal' }, '203.0.113.9')).toBe(false);
+  });
+});
