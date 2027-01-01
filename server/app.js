@@ -4,6 +4,8 @@ import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { safeEqual, sha256 } from './crypto.js';
 import { createPremium } from './premium.js';
+import { createLimiter, ipKey } from './rateLimit.js';
+import * as youtube from './youtube.js';
 
 const VIDEO_EXT = /\.(mp4|m4v|webm)$/i;
 const PREMIUM_ROUTES = ['/auth', '/account', '/billing', '/curriculum'];
@@ -44,7 +46,7 @@ export function createApp({ appPassword, mediaDir, distDir, db, trustProxy = 'lo
 
     const watch = encodeURIComponent(`https://www.youtube.com/watch?v=${youtubeId}`);
     try {
-      const r = await fetch(`https://www.youtube.com/oembed?format=json&url=${watch}`, {
+      const r = await fetch(`${youtube.HOST}/oembed?format=json&url=${watch}`, {
         signal: AbortSignal.timeout(8000),
       });
       if (r.status === 401 || r.status === 403) {
@@ -63,16 +65,47 @@ export function createApp({ appPassword, mediaDir, distDir, db, trustProxy = 'lo
   // blocked by DNS. The script it pulls in is redirected to youtube-nocookie.com, like the embed.
   app.get('/api/youtube-iframe-api.js', async (_req, res) => {
     try {
-      const r = await fetch('https://www.youtube.com/iframe_api', { signal: AbortSignal.timeout(8000) });
+      const r = await fetch(youtube.LOADER_URL, { signal: AbortSignal.timeout(8000) });
       if (!r.ok) throw new Error(`YouTube answered ${r.status}`);
       const loader = (await r.text()).replace(
-        /(scriptUrl\s*=\s*'https:\\?\/\\?\/www\.)youtube\.com/,
-        '$1youtube-nocookie.com',
+        /(scriptUrl\s*=\s*'https:\\?\/\\?\/)(?:www\.youtube\.com|youtube\.googleapis\.com)/,
+        '$1www.youtube-nocookie.com',
       );
       res.set('Cache-Control', 'public, max-age=3600').type('text/javascript').send(loader);
     } catch {
       res.status(502).type('text/plain').send('Could not reach YouTube');
     }
+  });
+
+  const limitLookups = createLimiter(120, 60_000);
+
+  /** Runs one search or listing request and turns its failure into a readable answer. */
+  const lookup = async (req, res, job) => {
+    const wait = limitLookups(ipKey(req.ip));
+    if (wait) return res.set('Retry-After', String(wait)).status(429).json({ error: 'Too many searches. Wait a minute.' });
+    try {
+      res.json(await job());
+    } catch (e) {
+      if (e.notFound) return res.status(404).json({ error: e.message });
+      log(`youtube lookup failed: ${e.message}`);
+      res.status(502).json({ error: 'Could not reach YouTube' });
+    }
+  };
+  /** The token for the following page, as YouTube issued it. */
+  const pageToken = (v) => (typeof v === 'string' && /^[\w%=.-]{1,6000}$/.test(v) ? v : undefined);
+
+  app.get('/api/youtube/search', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const type = req.query.type ?? 'video';
+    if (!q || q.length > 200) return res.status(400).json({ error: 'Enter something to search for' });
+    if (!youtube.SEARCH_TYPES.includes(type)) return res.status(400).json({ error: 'Unknown result type' });
+    return lookup(req, res, () => youtube.search(q, type, pageToken(req.query.page)));
+  });
+
+  app.get('/api/youtube/list/:id', (req, res) => {
+    const { id } = req.params;
+    if (!youtube.isListId(id)) return res.status(400).json({ error: 'Not a playlist or channel ID' });
+    return lookup(req, res, () => youtube.listVideos(id, pageToken(req.query.page)));
   });
 
   const premium = db ? createPremium({ db, log, ...premiumOptions }) : null;

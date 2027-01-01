@@ -31,6 +31,10 @@ Source: `master-prompt.md`. `[x]` = done and verified.
 - [x] T16 Browser check of the built app in automated Chrome: YouTube play, pause, trimmed end, Next Lesson; own file; Parent Mode; narrow screen
 - [x] T17 README with VPS deployment
 
+## Parent Mode search
+- [x] T29 Search and list videos, playlists and channels without `www.youtube.com`; + to add
+- [x] T30 Parent Mode in tabs and panes; checked in headless Edge at desktop and phone widths
+
 ## Needs a person (could not be checked here)
 - [ ] T18 Seek, replay and resume on a YouTube lesson in a normal browser. Automated Chrome stalls or errors after a seek, also with a bare YouTube embed.
 - [ ] T19 Try on the kid's tablet (especially iPad: tap-to-start and no native fullscreen on iPhone)

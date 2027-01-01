@@ -15,6 +15,14 @@ npm test
 
 Open **Parent Mode** (top right). The PIN is `1234`; change it under Settings.
 
+### Finding videos
+
+In Parent Mode, search YouTube for videos, playlists or channels and press **+** to add them to the chosen course or playlist. A course receives a playlist or channel as a new playlist; a playlist receives the videos at its end. At most 200 videos are taken at a time (the newest, for a channel).
+
+All of this goes through the server, which uses `www.youtube-nocookie.com` and `youtube.googleapis.com`, never `www.youtube.com` or `m.youtube.com`. The viewer's browser loads the player from `www.youtube-nocookie.com` and thumbnails from `i.ytimg.com` and `yt3.ggpht.com`, so those must not be blocked. The "Use this browser's YouTube sign-in" setting does need `www.youtube.com`.
+
+Search uses YouTube's internal web API with Restricted Mode on. It needs no key, but YouTube can change it without notice; pasting links still works if search stops.
+
 ## Deploy on a VPS
 
 ```bash

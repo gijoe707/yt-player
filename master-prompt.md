@@ -32,6 +32,7 @@ Known limits, to be stated in the README: YouTube may play ads, which an embed c
 ## 3. Server
 
 - `GET /api/info/:youtubeId`: title and thumbnail from YouTube's public oEmbed endpoint (no key, no cookies). Reports clearly when a video is missing or not embeddable. Only a valid 11-character ID is accepted.
+- `GET /api/youtube/search` and `GET /api/youtube/list/:id`: search for videos, playlists and channels, and list their videos. Metadata only, Restricted Mode on, rate limited, and no request to `www.youtube.com` or `m.youtube.com` (networks may block them).
 - `GET /api/media`: lists video files in `./media/`.
 - `/media/*`: serves those files with HTTP Range support.
 - Optional `APP_PASSWORD` environment variable puts the whole site behind HTTP Basic auth. (Premium accounts in section 9 log in on top of it. Only the Razorpay webhook, which checks its own signature, is let through without it.)
@@ -63,6 +64,8 @@ One custom control bar for both source kinds: play / pause (clicking the picture
 
 Lock button top right, PIN gate (default `1234`, changeable). Inside:
 
+- Two tabs, Lessons and Settings & account, so little scrolling is needed. Lessons shows the curriculum tree beside the add tools (one at a time on a phone).
+- Search with a results list and a + button for videos, playlists and channels.
 - Curriculum builder: create, rename, reorder (up / down), delete at any depth.
 - Link parser: `watch?v=`, `youtu.be/`, `/embed/`, `/shorts/`, `/live/`, raw 11-character ID; fetches the title automatically.
 - Bulk add: one link per line.

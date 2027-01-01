@@ -34,4 +34,10 @@ input[type='range'] {
   .icon-btn {
     @apply inline-flex shrink-0 items-center justify-center rounded-md p-1.5 hover:bg-slate-500/20 disabled:opacity-30;
   }
+  .tab {
+    @apply rounded-t-lg border-b-2 border-transparent px-3 py-1.5 text-sm font-semibold text-slate-500 hover:text-accent;
+  }
+  .tab-on {
+    @apply border-accent text-accent;
+  }
 }
