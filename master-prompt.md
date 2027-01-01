@@ -110,6 +110,8 @@ Add an optional **Premium Cloud Sync** tier. A paying user's curriculum (folders
 
 ### 9.2 Payments (Razorpay)
 
+> Premium is now a monthly subscription. Section 10.2 replaces the one-time order described here.
+
 All Razorpay secrets are server-side environment variables: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`. The price is set by `PREMIUM_PRICE_PAISE` (integer paise, INR; e.g. 49900 = ₹499). Never put the secret or price logic in the client.
 
 1. **Create order:** `POST /api/billing/create-order` (requires a session). Creates a Razorpay order with amount from `PREMIUM_PRICE_PAISE`, currency `INR`, and a `receipt` of the form `acct_<accountId>_<timestamp>`, kept under the 40-character limit. Rate-limited (see 9.5).
@@ -194,46 +196,63 @@ Add these as tasks T21 onwards in `tasks.md`, one per subsection, and mark them 
 
 ## 10. Android app
 
-A native Android client for the same accounts and server. Premium features depend on the account's status as held by the server, which is the only source of truth.
+A native Android client for the same accounts and server, installed from an APK. It is not published on Google Play. Premium features depend on the account's status as held by the server, which is the only source of truth.
 
 ### 10.0 Before writing code
 
-Read `server/premium.js`, `server/db.js`, `server/app.js`, `server/validate.js`, `src/utils/sync.ts`, `README.md` and `tasks.md`. Confirm that 10.1 still describes them, check the Play policy (10.7), then propose a plan, including the choices marked **decide**. **Wait for approval.**
+Read `server/premium.js`, `server/db.js`, `server/app.js`, `server/validate.js`, `src/utils/sync.ts`, `README.md` and `tasks.md`. Confirm that 10.1 still describes them, read the current Razorpay Subscriptions and Android SDK documentation, then propose a plan, including the choices marked **decide**. **Wait for approval.**
 
 ### 10.1 What exists today
 
 - **Sign-in:** a passkey (section 9.1). Login sets a `__Host-` session cookie that lasts 30 days. The server stores only HMACs.
 - **Premium:** `accounts.premium_status` (`none`, `active`, `revoked`), recomputed from `payments` on each request. The owner is always premium.
 - **Payment:** a one-time Razorpay order, not a subscription. A webhook-confirmed payment never expires; only a refund or dispute revokes it. A checkout signature without its webhook lapses after 72 hours.
-- **Expiry:** none is stored or returned. Do not invent a subscription period. **Decide** if the business model should change; that is separate work.
+- **Expiry:** none is stored or returned. Section 10.2 adds it.
 - **Premium features:** cloud sync (`/api/curriculum`) only. Own files are tied to the owner role, not to payment.
 
-### 10.2 Server changes
+### 10.2 Monthly premium (changes section 9.2, web and app)
 
-Each needs tests. The web app and existing tests must keep working.
+Premium becomes an auto-renewing monthly Razorpay subscription. Check event names, signature format and SDK use against Razorpay's current documentation.
+
+- **Plan:** one monthly INR plan, set by `RAZORPAY_PLAN_ID`. The plan holds the price; it replaces `PREMIUM_PRICE_PAISE`.
+- **Start:** `POST /api/billing/create-subscription` replaces `create-order`, and `/api/billing/verify` checks the subscription's checkout signature. One live subscription per account.
+- **Source of truth:** the signed, idempotent webhook. Activation and each successful charge set the paid-until date to the end of the billed period. Events arriving late or out of order must not shorten or lengthen it wrongly.
+- **Lapse:** premium is active until the paid-until date. A failed renewal, cancellation or halt ends it then. A refund or dispute revokes it at once. **Decide** on extra days while Razorpay retries a failed renewal (suggested: 3).
+- **Cancel:** `POST /api/billing/cancel` stops renewal and keeps premium to the end of the paid period. Both web and app show the price, the next renewal date and a Cancel button.
+- **Account deletion** cancels the subscription first. If Razorpay cannot be reached, do not delete; say so and let the user retry.
+- **Lost passkey:** the user cannot log in to cancel, so the save screen says to cancel through Razorpay or the UPI / bank mandate, and the README tells the operator how to cancel by payment ID.
+- **Existing one-time payers:** **decide**; suggested: they keep premium with no expiry.
+- **Owner:** always premium, no subscription.
+
+### 10.2A Server changes for the app
+
+Each needs tests. The web app must keep working.
 
 1. **Device tokens.** New table `device_tokens` (`id`, `account_id` with cascade delete, `token_hash` unique, `label`, `created_at`, `last_used_at`). The token is 256 random bits, stored as an HMAC with `SERVER_PEPPER`, shown to the app once, and revocable. **Decide** whether it expires after long disuse.
-2. **Routes.** `POST /api/auth/device` (passkey and label, returns a token; same rate limits as login), `GET /api/auth/devices`, `DELETE /api/auth/devices/:id` (a token may also revoke itself). The web Account panel lists devices and can remove them.
-3. **Header.** Send the token as `X-Device-Token`, not `Authorization`: `APP_PASSWORD` already uses `Authorization: Basic`, and the app must send both when it is set. The account lookup accepts either a session cookie or a device token, including on `/media`. A token that is sent but unknown answers `401`, so the app can tell "revoked" from "signed out".
+2. **Routes.** `POST /api/auth/device` (passkey and label, returns a token; same rate limits as login), `GET /api/auth/devices`, `DELETE /api/auth/devices/:id` (a token may also revoke itself). The web Account panel lists devices and can remove them. Sign-up from the app uses the existing `create-passkey` route, then `auth/device`.
+3. **Header.** Send the token as `X-Device-Token`, not `Authorization`: `APP_PASSWORD` already uses `Authorization: Basic`, and the app must send both when it is set. Account, billing and curriculum routes and `/media` accept either a session cookie or a device token. A token that is sent but unknown answers `401`, so the app can tell "revoked" from "signed out".
 4. **Revocation.** Passkey rotation, account deletion (including the owner, whose account row stays) and a changed `OWNER_TOKEN_HASH` delete device tokens as they delete sessions.
-5. **Status.** `GET /api/entitlement` returns `{ accountId, role, premiumStatus, expiresAt, issuedAt }` signed by the server (Ed25519; private key in an environment variable, public key built into the app). `expiresAt` is `null` for a confirmed payment and `verified_at` + 72 h for an unconfirmed one.
-6. **Docs.** New variables in `.env.example` and `README.md`.
+5. **Status.** `GET /api/entitlement` returns `{ accountId, role, premiumStatus, expiresAt, renews, issuedAt }` signed by the server (Ed25519; private key in an environment variable, public key built into the app). `expiresAt` is the paid-until date (`null` for the owner and any lifetime account); for a checkout not yet confirmed by webhook it is at most 72 h ahead.
+6. **Docs.** New variables and webhook events in `.env.example` and `README.md`.
 
 ### 10.3 App
 
 - Kotlin and Jetpack Compose, in `C:\Users\Reuben\Claude Workspace\yt-player-android`, outside this repo.
 - Server address in one build config value. HTTPS only; cleartext traffic disabled.
-- Sign in only, with an existing passkey. The app does not create accounts or take payment.
+- **Sign in** with the same passkey created on the web, typed or pasted. No separate app password.
+- **Sign up** in the app too: create a passkey, then the one-time save step of section 9.1. The passkey works on the web.
+- **Subscribe and cancel** in the app with the Razorpay Android SDK (10.7). Delete the account from the app.
 - Device token (and `APP_PASSWORD`, if used) encrypted with an Android Keystore key and left out of backups.
 - Works without an account as the free, local-only app.
 - Child view as in sections 5 and 6: lesson tree, breadcrumbs, player, completion and progress. Never autoplay.
-- Parent area behind a PIN (section 7): add by search or link, build and reorder the curriculum, reset progress, back up and restore in the web app's JSON format, sign in and out. Search uses the server's `/api/youtube/*` and `/api/info` routes; the app calls no YouTube API itself.
+- Parent area behind a PIN (section 7): add by search or link, build and reorder the curriculum, reset progress, back up and restore in the web app's JSON format, sign up, sign in and out, subscribe, cancel and delete the account. Search uses the server's `/api/youtube/*` and `/api/info` routes; the app calls no YouTube API itself.
 
 ### 10.4 Premium and offline
 
 - Fetch the entitlement on launch, on resume and before each premium action. Verify its signature. Never decide premium from a flag the device can edit.
 - Offline: honour the last verified entitlement for up to `OFFLINE_GRACE_DAYS` (build config, default 7), never past `expiresAt`. A clock set back must not extend it: compare with `issuedAt`, the latest time seen and `elapsedRealtime`.
 - `401`, `402` or a signed `revoked` ends premium at once. A network error does not.
+- An offline device cannot learn of a renewal, so after `expiresAt` premium pauses until it connects.
 - When premium lapses, keep all lessons and progress on the device and stop only cloud sync. Keep unsent changes so they can upload if premium returns.
 - Cloud sync needs the network, so during the offline period changes are only queued.
 
@@ -252,17 +271,21 @@ It must match the web app (section 2A and `src/components/engines.tsx`).
 - Give the page the server's origin as its base URL, or YouTube refuses to play (error 153).
 - Own files play with Media3.
 
-### 10.7 Google Play
+### 10.7 Payments and distribution
 
-- The audience includes children: follow the Families policy. No ads, no analytics or tracking SDKs, no more data collected than sync needs.
-- Payment stays on the website. The app must not sell, link to or mention buying there unless current Play payments policy for the target countries allows it. **Check the current policy and report it before building any paywall screen.** **Decide** the target countries.
-- Also check current policy on embedded YouTube players in WebViews and on account deletion in apps that offer sign-in, and report the risks. Covering the player already goes against YouTube's embed terms (section 2), which may affect review.
+- **Gateway:** Razorpay. The app gets the public key ID and subscription ID from the server and opens the Razorpay Android SDK. No secret or price logic is in the app.
+- After checkout the app sends the signature to `/api/billing/verify`, then reloads the entitlement. The app never grants premium from the SDK's success callback alone.
+- Sign-up, payment, cancel and delete are only in the parent area, behind the PIN. The child view never shows upsell.
+- Payer details are collected by Razorpay, not by the app or server.
+- **Not on Google Play.** Ship a signed release APK with its keystore kept out of the repo. The README covers installing it and updating it. **Decide** where it is downloaded from and whether the app checks for updates.
+- Still no ads, analytics or tracking SDKs, and collect no more data than sync and payment need. Report what the Razorpay SDK itself collects.
 
 ### 10.8 Done means
 
 - Server changes are tested; existing tests and the web app still work.
-- App tests cover active, expired (unconfirmed payment and offline period), revoked (device and passkey rotation), refunded and offline states, and clock rollback.
-- A debug APK builds, with a README on configuring and running it.
+- App tests cover active, expired (unconfirmed payment and offline period), revoked (device and passkey rotation), refunded, cancelled, failed-renewal and offline states, and clock rollback.
+- A debug APK and a signed release APK build, with a README on configuring and running it.
 - Playback checked on a real device or emulator, including a 4:3 video.
+- A test-mode subscription, renewal and cancellation from both web and app. This needs a person with Razorpay test keys and Subscriptions enabled on the account.
 - The report says plainly what could not be tested.
 - Tracked in `tasks.md`, T33 onwards.
