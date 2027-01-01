@@ -78,7 +78,9 @@ WantedBy=multi-user.target
 | `OWNER_TOKEN_HASH` | none | Hash of the owner passkey, from `npm run owner-passkey` |
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | none | API keys from the Razorpay dashboard |
 | `RAZORPAY_WEBHOOK_SECRET` | none | The secret you choose when adding the webhook (not the key secret) |
-| `PREMIUM_PRICE_PAISE` | none | One-time price in paise; `49900` is ₹499 |
+| `RAZORPAY_PLAN_ID` | none | The monthly plan from the Razorpay dashboard; it holds the price |
+| `PREMIUM_GRACE_DAYS` | 3 | Extra days of premium while Razorpay retries a failed renewal |
+| `ENTITLEMENT_PRIVATE_KEY` | none | Signs the premium status for the Android app; from `npm run entitlement-key` |
 | `BACKUP_DIR`, `BACKUP_DAYS` | none, 14 | Where `npm run backup` writes, and how long copies are kept |
 
 ## Deploy with Docker
@@ -136,15 +138,28 @@ Put the hash in `.env` and restart. The owner syncs without paying and may use `
 
 ### Razorpay
 
-1. Set the four Razorpay variables. Start with test-mode keys.
-2. In the dashboard, add a webhook to `https://learn.example.com/api/billing/webhook` with the same secret and the events `order.paid`, `payment.captured`, `refund.processed` and `payment.dispute.created`.
-3. Pay once in test mode and check the log for `webhook … applied`.
+Premium is a monthly subscription.
 
-Premium starts as soon as checkout succeeds, but lapses after 72 hours if the webhook has not confirmed it, so a wrong webhook address will cut off paying customers. Any refund, including a partial one, ends premium.
+1. In the dashboard, with Subscriptions enabled on the account, make a plan: monthly, in INR.
+2. Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` and `RAZORPAY_PLAN_ID`. Start with test-mode keys.
+3. Add a webhook to `https://learn.example.com/api/billing/webhook` with the same secret and the events `subscription.authenticated`, `subscription.activated`, `subscription.charged`, `subscription.pending`, `subscription.halted`, `subscription.cancelled`, `subscription.completed`, `refund.processed` and `payment.dispute.created`. Keep `order.paid` and `payment.captured` if you ever took one-time payments.
+4. Subscribe once in test mode and check the log for `webhook … applied`.
+
+- Premium starts when checkout succeeds, but lapses after 72 hours if no charge is confirmed by webhook, so a wrong webhook address cuts off paying customers.
+- Premium lasts to the end of the paid month. A failed renewal gets `PREMIUM_GRACE_DAYS` more. Cancelling keeps the paid time.
+- A refund or dispute of the latest month ends premium at once. It does not cancel the subscription: cancel it too, or next month's charge restores premium.
+- A subscription ends by itself after 120 months, as Razorpay requires a number of cycles.
+- One-time payments made before subscriptions keep premium for good.
+
+**Cancelling for someone who lost their passkey:** they cannot log in. Find the payment by its ID in the Razorpay dashboard (Transactions, then the linked subscription) and cancel the subscription there. They can also revoke the mandate in their UPI app or bank.
+
+### Android app
+
+Run `npm run entitlement-key`, put the private key in `.env`, and give the public key to the app build. The app signs in with a passkey and then holds its own token; Parent Mode → Account lists the devices and can sign them out. A new passkey signs all of them out.
 
 ### Deleting an account
 
-Parent Mode → Delete account, or `DELETE /api/account` with the session cookie and `Content-Type: application/json`. This removes the account, its curriculum and its sessions. Payment records (Razorpay IDs, amount, status) are kept for tax purposes. Backups still hold the deleted data until they expire after `BACKUP_DAYS`.
+Parent Mode → Delete account, or `DELETE /api/account` with the session cookie and `Content-Type: application/json`. A subscription is cancelled first; if Razorpay cannot be reached nothing is deleted. This then removes the account, its curriculum, its sessions and its app tokens. Payment records (Razorpay IDs, amount, status) are kept for tax purposes. Backups still hold the deleted data until they expire after `BACKUP_DAYS`.
 
 ### Backups
 

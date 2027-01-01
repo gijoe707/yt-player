@@ -1,11 +1,12 @@
 import { Cloud as CloudIcon, Copy, Download, KeyRound, LogOut, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { type CurriculumNode, listVideos } from '../types/curriculum';
 import { type Cloud, forgetSync } from '../useCloud';
-import { api } from '../utils/cloudApi';
+import { api, type Device } from '../utils/cloudApi';
 import { openCheckout } from '../utils/razorpay';
 
 const rupees = (paise: number) => `₹${(paise / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
 
 export default function AccountPanel({ cloud, nodes }: { cloud: Cloud; nodes: CurriculumNode[] }) {
   const [passkey, setPasskey] = useState('');
@@ -13,6 +14,12 @@ export default function AccountPanel({ cloud, nodes }: { cloud: Cloud; nodes: Cu
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const { info, sync } = cloud;
+  const [devices, setDevices] = useState<Device[]>([]);
+  const accountId = info?.account?.id;
+  useEffect(() => {
+    setDevices([]);
+    if (accountId) api.devices().then(setDevices, () => {});
+  }, [accountId]);
   if (!info?.enabled) return null;
   const { account } = info;
 
@@ -49,6 +56,7 @@ export default function AccountPanel({ cloud, nodes }: { cloud: Cloud; nodes: Cu
   const rotate = act(async () => {
     if (!confirm('Make a new passkey? The old one stops working and every other device is logged out.')) return;
     setPasskey((await api.rotate()).passkey);
+    setDevices([]); // A new passkey signs every app device out.
   });
 
   const remove = act(async () => {
@@ -61,8 +69,22 @@ export default function AccountPanel({ cloud, nodes }: { cloud: Cloud; nodes: Cu
     return done;
   });
 
-  const upgrade = act(async () => {
-    const result = await openCheckout(await api.createOrder());
+  const cancel = act(async () => {
+    if (!confirm('Cancel the monthly subscription? You will not be charged again. Premium lasts until the end of the time already paid for.')) return;
+    await api.cancelSubscription();
+    await cloud.reload();
+    return 'Subscription cancelled.';
+  });
+
+  const removeDevice = (d: Device) =>
+    act(async () => {
+      if (!confirm(`Sign out "${d.label}"? It keeps its lessons but stops syncing.`)) return;
+      await api.removeDevice(d.id);
+      setDevices(await api.devices());
+    })();
+
+  const subscribe = act(async () => {
+    const result = await openCheckout(await api.createSubscription());
     if (!result) return 'Payment cancelled.';
     try {
       await api.verifyPayment(result);
@@ -127,9 +149,26 @@ export default function AccountPanel({ cloud, nodes }: { cloud: Cloud; nodes: Cu
             {account.premium_status === 'revoked' ? 'Premium ended after a refund or dispute. ' : 'Premium is not active. '}
             Lessons are saved on this device only.
           </p>
-          {info.pricePaise !== null && (
-            <button className="btn btn-primary" disabled={busy} onClick={upgrade}>
-              Turn on cloud sync for {rupees(info.pricePaise)}
+          {info.payments && (
+            <button className="btn btn-primary" disabled={busy} onClick={subscribe}>
+              {info.pricePaise === null ? 'Subscribe monthly' : `Turn on cloud sync for ${rupees(info.pricePaise)} a month`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {account && account.role === 'customer' && (account.renews || (account.premium_status === 'active' && account.expiresAt)) && (
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          <p className="min-w-48 flex-1">
+            {!account.renews
+              ? `Premium until ${day(account.expiresAt!)}. It will not renew.`
+              : account.premium_status === 'active'
+                ? `Monthly subscription${info.pricePaise === null ? '' : `, ${rupees(info.pricePaise)} a month`}. Paid up to ${day(account.expiresAt!)}, including any days allowed for a late payment.`
+                : 'The monthly subscription is still open and may charge you.'}
+          </p>
+          {account.renews && (
+            <button className="btn" disabled={busy} onClick={cancel}>
+              Cancel subscription
             </button>
           )}
         </div>
@@ -163,6 +202,24 @@ export default function AccountPanel({ cloud, nodes }: { cloud: Cloud; nodes: Cu
               </button>{' '}
               {summary(sync.conflict.nodes)}. Replaces this device's copy.
             </li>
+          </ul>
+        </div>
+      )}
+
+      {devices.length > 0 && (
+        <div className="text-sm">
+          <h4 className="font-semibold">Signed-in app devices</h4>
+          <ul className="mt-1 flex flex-col gap-1">
+            {devices.map((d) => (
+              <li key={d.id} className="flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate">
+                  {d.label} <span className="text-slate-500">· last used {day(d.lastUsedAt)}</span>
+                </span>
+                <button className="btn" aria-label={`Sign out ${d.label}`} disabled={busy} onClick={() => removeDevice(d)}>
+                  Sign out
+                </button>
+              </li>
+            ))}
           </ul>
         </div>
       )}
@@ -248,7 +305,8 @@ function SavePasskey({ passkey, onDone }: { passkey: string; onDone(): void }) {
           </span>
         </div>
         <p className="text-sm text-amber-800">
-          This is the only way into your account. If you lose it, you lose access to the saved curriculum. Nobody can recover it for you.
+          This is the only way into your account. If you lose it, you lose access to the saved curriculum. Nobody can recover it for you. A
+          monthly subscription would then have to be cancelled through Razorpay, or your UPI app or bank.
         </p>
         <label className="flex gap-2 text-sm font-semibold">
           <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} /> I have saved my passkey

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createSigner } from './entitlement.js';
 
 export const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -15,23 +16,25 @@ export function readConfig(env = process.env) {
     trustProxy: env.TRUST_PROXY || 'loopback',
     ownerTokenHash: (env.OWNER_TOKEN_HASH || '').toLowerCase(),
     billing: null,
+    graceDays: env.PREMIUM_GRACE_DAYS === undefined || env.PREMIUM_GRACE_DAYS === '' ? 3 : Number(env.PREMIUM_GRACE_DAYS),
+    entitlementKey: env.ENTITLEMENT_PRIVATE_KEY || '',
   };
+  if (!Number.isInteger(config.graceDays) || config.graceDays < 0) throw new Error('PREMIUM_GRACE_DAYS must be a whole number of days');
+  if (config.entitlementKey) createSigner(config.entitlementKey);
   if (config.pepper && config.pepper.length < 32) throw new Error('SERVER_PEPPER must be at least 32 characters');
   if (config.ownerTokenHash && !/^[0-9a-f]{64}$/.test(config.ownerTokenHash)) {
     throw new Error('OWNER_TOKEN_HASH must be 64 hex characters; make one with: npm run owner-passkey');
   }
 
-  const names = ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET', 'PREMIUM_PRICE_PAISE'];
+  const names = ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET', 'RAZORPAY_PLAN_ID'];
   const missing = names.filter((n) => !env[n]);
   if (missing.length && missing.length < names.length) throw new Error(`Razorpay is only partly set up. Missing: ${missing.join(', ')}`);
   if (!missing.length) {
-    const pricePaise = Number(env.PREMIUM_PRICE_PAISE);
-    if (!Number.isInteger(pricePaise) || pricePaise < 100) throw new Error('PREMIUM_PRICE_PAISE must be a whole number of paise, at least 100');
     config.billing = {
       keyId: env.RAZORPAY_KEY_ID,
       keySecret: env.RAZORPAY_KEY_SECRET,
       webhookSecret: env.RAZORPAY_WEBHOOK_SECRET,
-      pricePaise,
+      planId: env.RAZORPAY_PLAN_ID,
     };
   }
   if (!config.pepper && (config.ownerTokenHash || config.billing)) {

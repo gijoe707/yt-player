@@ -8,7 +8,7 @@ import { createLimiter, ipKey } from './rateLimit.js';
 import * as youtube from './youtube.js';
 
 const VIDEO_EXT = /\.(mp4|m4v|webm)$/i;
-const PREMIUM_ROUTES = ['/auth', '/account', '/billing', '/curriculum'];
+const PREMIUM_ROUTES = ['/auth', '/account', '/billing', '/curriculum', '/entitlement'];
 
 /** Without a db the premium routes do not exist and the app is the free, local-only one. */
 export function createApp({ appPassword, mediaDir, distDir, db, trustProxy = 'loopback', log = console.log, ...premiumOptions }) {
@@ -128,7 +128,7 @@ export function createApp({ appPassword, mediaDir, distDir, db, trustProxy = 'lo
       PREMIUM_ROUTES.some((p) => req.path === p || req.path.startsWith(`${p}/`)) ? premium.router(req, res, next) : next(),
     );
   } else {
-    app.get('/api/account', (_req, res) => res.json({ enabled: false, account: null, ownFiles: true, pricePaise: null }));
+    app.get('/api/account', (_req, res) => res.json({ enabled: false, account: null, ownFiles: true, payments: false, pricePaise: null }));
   }
 
   app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));

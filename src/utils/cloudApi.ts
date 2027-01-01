@@ -4,13 +4,26 @@ export interface Account {
   id: string;
   role: 'owner' | 'customer';
   premium_status: 'none' | 'active' | 'revoked';
+  /** When premium ends (ms); null when it has no end date or is not active. */
+  expiresAt?: number | null;
+  /** A subscription will charge again unless cancelled. */
+  renews?: boolean;
+}
+
+export interface Device {
+  id: number;
+  label: string;
+  createdAt: number;
+  lastUsedAt: number;
+  current: boolean;
 }
 
 export interface CloudInfo {
   enabled: boolean;
   account: Account | null;
   ownFiles: boolean;
-  /** Null when this server takes no payments. */
+  payments: boolean;
+  /** Per month. Null when there are no payments or the price cannot be read just now. */
   pricePaise: number | null;
 }
 
@@ -61,7 +74,10 @@ export const api = {
   logout: () => call('POST', '/auth/logout'),
   rotate: () => call<{ passkey: string }>('POST', '/auth/rotate'),
   deleteAccount: () => call<{ message: string }>('DELETE', '/account'),
-  createOrder: () => call<{ order_id: string; key_id: string }>('POST', '/billing/create-order'),
+  createSubscription: () => call<{ subscription_id: string; key_id: string }>('POST', '/billing/create-subscription'),
+  cancelSubscription: () => call<Account>('POST', '/billing/cancel'),
+  devices: () => call<Device[]>('GET', '/auth/devices'),
+  removeDevice: (id: number) => call('DELETE', `/auth/devices/${id}`),
   verifyPayment: (details: unknown) => call<Account>('POST', '/billing/verify', details),
 
   async load(): Promise<CloudCopy> {

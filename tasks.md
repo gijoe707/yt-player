@@ -51,3 +51,9 @@ Source: `master-prompt.md`. `[x]` = done and verified.
 - [ ] T28 Needs a person: make one payment with Razorpay test-mode keys on the HTTPS site, then a refund, and check the webhook in the log
 - [x] T31 Videos that are not 16:9 are no longer cropped at top and bottom
 - [x] T32 Installable as an app (PWA): manifest, icons, service worker
+- [ ] T33 Premium as a monthly Razorpay subscription: create, webhook, cancel, cancel before account deletion (10.2). Built and tested against a stand-in; open until a test-mode subscription has been paid, renewed and cancelled.
+- [x] T34 App device tokens, `X-Device-Token`, device list in the Account panel (10.2A 1-4)
+- [x] T35 Signed premium status `/api/entitlement` (10.2A 5-6)
+- [x] T36 Web Account panel for monthly premium: price, renewal date, cancel
+- [x] T37 Android app (master-prompt 10.3 to 10.7), in ../yt-player-android
+- [ ] T38 Android: release build against the real server, and a test-mode payment from the app (needs a person, see BACKLOG.md)

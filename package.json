@@ -8,6 +8,7 @@
     "start": "node --env-file-if-exists=.env server/index.js",
     "test": "vitest run",
     "owner-passkey": "node --env-file-if-exists=.env scripts/owner-passkey.js",
+    "entitlement-key": "node scripts/entitlement-key.js",
     "backup": "node --env-file-if-exists=.env scripts/backup.js"
   },
   "keywords": [],

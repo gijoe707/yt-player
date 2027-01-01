@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync, verify } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,8 +10,11 @@ import { openDb } from './db.js';
 import { createLimiter, ipKey } from './rateLimit.js';
 
 const pepper = 'p'.repeat(32);
-const billing = { keyId: 'rzp_test_x', keySecret: 'key-secret', webhookSecret: 'hook-secret', pricePaise: 49900 };
+const billing = { keyId: 'rzp_test_x', keySecret: 'key-secret', webhookSecret: 'hook-secret', planId: 'plan_x' };
 const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const entitlementKey = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
 const open = [];
 
 afterEach(() => {
@@ -23,18 +26,25 @@ async function setup(options = {}) {
   writeFileSync(path.join(mediaDir, 'a.mp4'), '0123456789');
   const db = options.db === undefined ? openDb(':memory:') : options.db;
   const logs = [];
-  const orders = [];
+  const calls = [];
+  /** status: what Razorpay says about each subscription; 'created' until a test says otherwise. */
+  const razorpay = { down: false, made: 0, status: {} };
   const clock = { now: 1_800_000_000_000 };
   const app = createApp({
     mediaDir,
     distDir: path.join(mediaDir, 'none'),
     pepper,
     billing,
+    entitlementKey,
     log: (l) => logs.push(l),
     now: () => clock.now,
-    fetch: async (_url, init) => {
-      orders.push(JSON.parse(init.body));
-      return Response.json({ id: `order_${orders.length}` });
+    fetch: async (url, init) => {
+      const path = url.replace('https://api.razorpay.com/v1', '');
+      calls.push({ method: init.method, path, body: init.body && JSON.parse(init.body) });
+      if (razorpay.down) return new Response('', { status: 500 });
+      if (path.startsWith('/plans/')) return Response.json({ item: { amount: 9900 } });
+      if (path === '/subscriptions') return Response.json({ id: `sub_${++razorpay.made}` });
+      return Response.json({ status: razorpay.status[path.split('/')[2]] ?? 'created' });
     },
     ...options,
     db,
@@ -70,7 +80,13 @@ async function setup(options = {}) {
       } catch {}
       return { status: res.status, body: json, text, headers: res.headers };
     };
-    return { jar, get: (u, h) => send('GET', u, undefined, h), post: (u, b, h) => send('POST', u, b, h), put: (u, b) => send('PUT', u, b), del: (u) => send('DELETE', u) };
+    return {
+      jar,
+      get: (u, h) => send('GET', u, undefined, h),
+      post: (u, b, h) => send('POST', u, b, h),
+      put: (u, b, h) => send('PUT', u, b, h),
+      del: (u, h) => send('DELETE', u, undefined, h),
+    };
   };
 
   const hook = (event, { id = `evt_${Math.random()}`, signature } = {}) => {
@@ -86,17 +102,31 @@ async function setup(options = {}) {
     const { body } = await b.post('/api/auth/create-passkey');
     Object.assign(b, { passkey: body.passkey, id: body.id });
     if (paid) {
-      const { body: order } = await b.post('/api/billing/create-order');
-      b.orderId = order.order_id;
-      await hook(captured(order.order_id));
+      const { body: made } = await b.post('/api/billing/create-subscription');
+      b.sub = made.subscription_id;
+      await hook(charged(b.sub, clock.now + 30 * DAY));
     }
     return b;
   };
-  return { db, logs, orders, clock, browser, hook, customer, base };
+  /** An account from before subscriptions, with an order awaiting or having a one-time payment. */
+  const oneTime = async (orderId = 'order_1') => {
+    const b = await customer();
+    db.prepare("INSERT INTO payments (account_id, razorpay_order_id, amount_paise, currency, status) VALUES (?, ?, 49900, 'INR', 'created')").run(b.id, orderId);
+    return b;
+  };
+  return { db, logs, calls, razorpay, clock, browser, hook, customer, oneTime, base };
 }
 
 const payment = (order_id, extra) => ({ entity: { id: `pay_${order_id}`, order_id, amount: 49900, currency: 'INR', ...extra } });
 const captured = (orderId, extra) => ({ event: 'payment.captured', payload: { payment: payment(orderId, extra) } });
+const charged = (sub, until, { id = `pay_${sub}_${until}`, kind = 'charged', status = 'active', at } = {}) => ({
+  event: `subscription.${kind}`,
+  created_at: at,
+  payload: {
+    subscription: { entity: { id: sub, status, current_end: Math.floor(until / 1000) } },
+    payment: { entity: { id, amount: 9900, currency: 'INR' } },
+  },
+});
 const video = (id, extra) => ({ type: 'video', id, title: id, youtubeId: 'dQw4w9WgXcQ', completed: false, ...extra });
 const data = (...nodes) => ({ version: 1, nodes });
 const status = async (b) => (await b.get('/api/account')).body.account?.premium_status;
@@ -158,78 +188,229 @@ describe('passkeys and sessions', () => {
     const res = await a.del('/api/account');
     expect(res.body.message).toMatch(/Payment records are kept/);
     const count = (t) => db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
-    expect([count('accounts'), count('sessions'), count('curricula'), count('payments')]).toEqual([0, 0, 0, 1]);
+    expect([count('accounts'), count('sessions'), count('curricula'), count('charges')]).toEqual([0, 0, 0, 1]);
     expect((await a.post('/api/auth/login', { passkey: a.passkey })).status).toBe(401);
   });
 });
 
-describe('payments', () => {
-  it('creates an order with the server price and a short receipt', async () => {
-    const { customer, orders } = await setup();
+describe('monthly premium', () => {
+  const proof = (sub, payment = 'pay_1') => ({
+    razorpay_subscription_id: sub,
+    razorpay_payment_id: payment,
+    razorpay_signature: hmac(billing.keySecret, `${payment}|${sub}`),
+  });
+  const account = async (b) => (await b.get('/api/account')).body.account;
+
+  it('creates one subscription to the plan and reuses it until paid', async () => {
+    const { customer, calls } = await setup();
     const a = await customer();
-    const res = await a.post('/api/billing/create-order', { amount: 1 });
-    expect(res.body).toEqual({ order_id: 'order_1', key_id: 'rzp_test_x' });
-    expect(orders[0]).toMatchObject({ amount: 49900, currency: 'INR' });
-    expect(orders[0].receipt).toMatch(new RegExp(`^acct_${a.id}_\\d+$`));
-    expect(orders[0].receipt.length).toBeLessThanOrEqual(40);
+    expect((await a.post('/api/billing/create-subscription', { amount: 1 })).body).toEqual({ subscription_id: 'sub_1', key_id: 'rzp_test_x' });
+    expect((await a.post('/api/billing/create-subscription')).body.subscription_id).toBe('sub_1');
+    expect(calls.filter((c) => c.path === '/subscriptions')).toEqual([
+      { method: 'POST', path: '/subscriptions', body: { plan_id: 'plan_x', total_count: 120, customer_notify: 1 } },
+    ]);
+    expect((await a.get('/api/account')).body.pricePaise).toBe(9900);
     expect((await a.get('/api/curriculum')).status).toBe(402);
   });
 
-  it('activates through the webhook; a replay changes nothing', async () => {
-    const { customer, hook, db } = await setup();
-    const a = await customer();
-    await a.post('/api/billing/create-order');
-    expect((await hook(captured('order_1'), { id: 'evt_1' })).status).toBe(200);
+  it('lasts to the end of the paid month plus the retry days, and each charge extends it', async () => {
+    const { customer, clock, hook } = await setup();
+    const a = await customer({ paid: true });
+    const first = clock.now + 30 * DAY;
+    expect(await account(a)).toMatchObject({ premium_status: 'active', renews: true, expiresAt: Math.floor(first / 1000) * 1000 + 3 * DAY });
+    await hook(charged(a.sub, first + 30 * DAY));
+    clock.now = first + 10 * DAY;
+    await a.post('/api/auth/login', { passkey: a.passkey });
     expect(await status(a)).toBe('active');
-    const before = JSON.stringify(db.prepare('SELECT * FROM payments').all());
-    expect((await hook(captured('order_1'), { id: 'evt_1' })).status).toBe(200);
-    expect(JSON.stringify(db.prepare('SELECT * FROM payments').all())).toBe(before);
-    expect(db.prepare('SELECT COUNT(*) AS n FROM webhook_events').get().n).toBe(1);
+    clock.now = first + 34 * DAY;
+    await a.post('/api/auth/login', { passkey: a.passkey });
+    expect(await status(a)).toBe('none');
   });
 
-  it('rejects forged webhooks and ignores wrong amounts and unknown orders', async () => {
-    const { customer, hook, db } = await setup();
-    const a = await customer();
-    await a.post('/api/billing/create-order');
-    expect((await hook(captured('order_1'), { signature: 'f'.repeat(64) })).status).toBe(401);
-    expect((await hook(captured('order_1'), { signature: '' })).status).toBe(401);
-    expect(db.prepare('SELECT COUNT(*) AS n FROM webhook_events').get().n).toBe(0);
-    await hook(captured('order_1', { amount: 100 }));
-    expect((await hook(captured('order_other'))).status).toBe(200);
-    expect(await status(a)).toBe('none');
+  it('an older charge arriving late does not shorten it, and a replay changes nothing', async () => {
+    const { customer, clock, hook, db } = await setup();
+    const a = await customer({ paid: true });
+    const before = (await account(a)).expiresAt;
+    await hook(charged(a.sub, clock.now - 30 * DAY), { id: 'evt_old' });
+    await hook(charged(a.sub, clock.now - 30 * DAY), { id: 'evt_old' });
+    expect((await account(a)).expiresAt).toBe(before);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM charges').get().n).toBe(2);
   });
 
   it('takes a checkout signature for 72 hours, then needs the webhook', async () => {
     const { customer, clock, hook } = await setup();
     const a = await customer();
     const stranger = await customer();
-    await a.post('/api/billing/create-order');
-    const proof = (signature) => ({ razorpay_order_id: 'order_1', razorpay_payment_id: 'pay_1', razorpay_signature: signature });
-    const good = hmac(billing.keySecret, 'order_1|pay_1');
-    expect((await a.post('/api/billing/verify', proof('0'.repeat(64)))).status).toBe(400);
-    expect((await stranger.post('/api/billing/verify', proof(good))).status).toBe(400);
-    expect((await a.post('/api/billing/verify', proof(good))).body.premium_status).toBe('active');
+    await a.post('/api/billing/create-subscription');
+    expect((await a.post('/api/billing/verify', { ...proof('sub_1'), razorpay_signature: '0'.repeat(64) })).status).toBe(400);
+    expect((await stranger.post('/api/billing/verify', proof('sub_1'))).status).toBe(400);
+    expect((await a.post('/api/billing/verify', proof('sub_1'))).body.premium_status).toBe('active');
     clock.now += 73 * HOUR;
     expect(await status(a)).toBe('none');
-    await hook(captured('order_1', { id: 'pay_1' }));
+    await hook(charged('sub_1', clock.now + 20 * DAY, { id: 'pay_1' }));
     expect(await status(a)).toBe('active');
   });
 
   it.each([
     ['refund.processed', 'refund'],
     ['payment.dispute.created', 'dispute'],
-  ])('%s revokes premium, and a late capture does not restore it', async (event, key) => {
-    const { customer, hook } = await setup();
-    const a = await customer({ paid: true });
-    await hook({ event, payload: { [key]: { entity: { payment_id: `pay_${a.orderId}` } } } });
-    expect(await status(a)).toBe('revoked');
-    await hook({ event: 'order.paid', payload: captured(a.orderId).payload });
+  ])('%s revokes at once, even before the charge arrives; the next month restores', async (event, key) => {
+    const { customer, clock, hook } = await setup();
+    const a = await customer();
+    await a.post('/api/billing/create-subscription');
+    await hook({ event, payload: { [key]: { entity: { payment_id: 'pay_1' } } } });
+    await hook(charged('sub_1', clock.now + 30 * DAY, { id: 'pay_1' }));
     expect(await status(a)).toBe('revoked');
     expect((await a.get('/api/curriculum')).status).toBe(402);
-    // Paying again works.
-    await a.post('/api/billing/create-order');
-    await hook(captured('order_2'));
+    await hook(charged('sub_1', clock.now + 60 * DAY, { id: 'pay_2' }));
     expect(await status(a)).toBe('active');
+  });
+
+  it('cancelling keeps the paid time, without the retry days', async () => {
+    const { customer, clock, calls } = await setup();
+    const a = await customer({ paid: true });
+    const res = await a.post('/api/billing/cancel');
+    expect(res.body).toMatchObject({ premium_status: 'active', renews: false, expiresAt: Math.floor((clock.now + 30 * DAY) / 1000) * 1000 });
+    expect(calls.at(-1)).toMatchObject({ path: '/subscriptions/sub_1/cancel', body: { cancel_at_cycle_end: true } });
+    expect((await a.post('/api/billing/cancel')).status).toBe(409);
+    expect((await a.post('/api/billing/create-subscription')).status).toBe(409);
+    clock.now += 30 * DAY;
+    await a.post('/api/auth/login', { passkey: a.passkey });
+    expect(await status(a)).toBe('none');
+    expect((await a.post('/api/billing/create-subscription')).body.subscription_id).toBe('sub_2');
+  });
+
+  it('a failed renewal ends it after the retry days; a new subscription replaces the halted one', async () => {
+    const { customer, clock, hook, calls, razorpay } = await setup();
+    const a = await customer({ paid: true });
+    razorpay.status[a.sub] = 'halted';
+    clock.now += 34 * DAY;
+    await hook(charged(a.sub, clock.now + 30 * DAY, { kind: 'halted', status: 'halted' }));
+    await a.post('/api/auth/login', { passkey: a.passkey });
+    expect(await status(a)).toBe('none');
+    expect((await a.post('/api/billing/create-subscription')).body.subscription_id).toBe('sub_2');
+    expect(calls.some((c) => c.path === '/subscriptions/sub_1/cancel' && c.body.cancel_at_cycle_end === false)).toBe(true);
+  });
+
+  it('never replaces a subscription Razorpay says is paid, and lets it be cancelled', async () => {
+    const { customer, clock, razorpay, calls } = await setup();
+    const a = await customer();
+    await a.post('/api/billing/create-subscription');
+    await a.post('/api/billing/verify', proof('sub_1'));
+    razorpay.status.sub_1 = 'active';
+    clock.now += 73 * HOUR; // the webhook never came
+    expect(await account(a)).toMatchObject({ premium_status: 'none', renews: true });
+    expect((await a.post('/api/billing/create-subscription')).status).toBe(409);
+    expect(calls.some((c) => c.path.endsWith('/cancel'))).toBe(false);
+    expect((await a.post('/api/billing/cancel')).body.renews).toBe(false);
+  });
+
+  it('replaces a refunded subscription, and forgets one that ended at Razorpay', async () => {
+    const { customer, hook, razorpay, calls } = await setup();
+    const a = await customer({ paid: true });
+    razorpay.status[a.sub] = 'active';
+    const payment = calls.length && a.sub;
+    const charge = (await account(a)).expiresAt - 3 * DAY;
+    await hook({ event: 'refund.processed', payload: { refund: { entity: { payment_id: `pay_${payment}_${charge}` } } } });
+    expect(await account(a)).toMatchObject({ premium_status: 'revoked', renews: true });
+    expect((await a.post('/api/billing/create-subscription')).body.subscription_id).toBe('sub_2');
+    razorpay.status.sub_2 = 'expired';
+    expect((await a.post('/api/billing/create-subscription')).body.subscription_id).toBe('sub_3');
+  });
+
+  it('asks for the price at most once a minute while Razorpay is down', async () => {
+    const { browser, razorpay, calls, clock } = await setup();
+    razorpay.down = true;
+    const b = browser();
+    expect((await b.get('/api/account')).body).toMatchObject({ payments: true, pricePaise: null });
+    await b.get('/api/account');
+    expect(calls).toHaveLength(1);
+    razorpay.down = false;
+    clock.now += 61_000;
+    expect((await b.get('/api/account')).body.pricePaise).toBe(9900);
+  });
+
+  it('deleting the account cancels first, and does nothing if that fails', async () => {
+    const { customer, razorpay, calls, db } = await setup();
+    const a = await customer({ paid: true });
+    razorpay.down = true;
+    expect((await a.del('/api/account')).status).toBe(502);
+    expect(await status(a)).toBe('active');
+    razorpay.down = false;
+    expect((await a.del('/api/account')).status).toBe(200);
+    expect(calls.at(-1)).toMatchObject({ path: '/subscriptions/sub_1/cancel', body: { cancel_at_cycle_end: false } });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM charges').get().n).toBe(1);
+  });
+
+  it('rejects forged webhooks and ignores unknown subscriptions', async () => {
+    const { customer, hook, db, clock } = await setup();
+    const a = await customer();
+    await a.post('/api/billing/create-subscription');
+    expect((await hook(charged('sub_1', clock.now + DAY), { signature: 'f'.repeat(64) })).status).toBe(401);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM webhook_events').get().n).toBe(0);
+    expect((await hook(charged('sub_other', clock.now + DAY))).status).toBe(200);
+    expect(await status(a)).toBe('none');
+  });
+});
+
+describe('one-time payments made before subscriptions', () => {
+  it('stay active for good, and a refund still revokes', async () => {
+    const { oneTime, hook, clock } = await setup();
+    const a = await oneTime();
+    await hook(captured('order_1', { amount: 100 }));
+    expect(await status(a)).toBe('none');
+    await hook(captured('order_1'));
+    clock.now += 20 * DAY;
+    expect((await a.get('/api/account')).body.account).toMatchObject({ premium_status: 'active', expiresAt: null });
+    await hook({ event: 'refund.processed', payload: { refund: { entity: { payment_id: 'pay_order_1' } } } });
+    expect(await status(a)).toBe('revoked');
+  });
+});
+
+describe('app devices', () => {
+  const signIn = async (world, passkey) => {
+    const app = world.browser();
+    const { body } = await app.post('/api/auth/device', { passkey, label: 'Phone' });
+    return { app, headers: { 'X-Device-Token': body.token }, token: body.token };
+  };
+
+  it('signs in with the web passkey, stores only a hash and can sync', async () => {
+    const world = await setup();
+    const web = await world.customer({ paid: true });
+    const { app, headers, token } = await signIn(world, web.passkey);
+    expect((await app.put('/api/curriculum', { baseVersion: 0, data: data(video('a')) }, headers)).status).toBe(200);
+    expect((await web.get('/api/curriculum')).body.version).toBe(1);
+    expect(JSON.stringify(world.db.prepare('SELECT * FROM device_tokens').all())).not.toContain(token);
+    expect(world.logs.join('\n')).not.toContain(token);
+    const list = (await web.get('/api/auth/devices')).body;
+    expect(list).toMatchObject([{ label: 'Phone', current: false }]);
+    await web.del(`/api/auth/devices/${list[0].id}`);
+    expect((await app.get('/api/curriculum', headers)).status).toBe(401);
+    expect((await app.get('/api/account', headers)).status).toBe(401);
+    expect((await app.get('/media/a.mp4', headers)).status).toBe(401);
+  });
+
+  it('rotation, logout and deletion end tokens', async () => {
+    const world = await setup();
+    const web = await world.customer();
+    const one = await signIn(world, web.passkey);
+    const two = await signIn(world, web.passkey);
+    expect((await one.app.post('/api/auth/logout', {}, one.headers)).status).toBe(200);
+    expect((await one.app.get('/api/auth/devices', one.headers)).status).toBe(401);
+    await web.post('/api/auth/rotate');
+    expect((await two.app.get('/api/auth/devices', two.headers)).status).toBe(401);
+    expect(world.db.prepare('SELECT COUNT(*) AS n FROM device_tokens').get().n).toBe(0);
+  });
+
+  it('gets a signed status that cannot be edited', async () => {
+    const world = await setup();
+    const web = await world.customer({ paid: true });
+    const { app, headers } = await signIn(world, web.passkey);
+    const { payload, signature } = (await app.get('/api/entitlement', headers)).body;
+    const bytes = Buffer.from(payload, 'base64');
+    expect(verify('sha256', bytes, publicKey, Buffer.from(signature, 'base64'))).toBe(true);
+    expect(JSON.parse(bytes)).toMatchObject({ accountId: web.id, premiumStatus: 'active', renews: true, issuedAt: world.clock.now });
+    expect((await world.browser().get('/api/entitlement')).status).toBe(401);
   });
 });
 
@@ -351,8 +532,8 @@ describe('security', () => {
     for (let i = 0; i < 10; i++) expect((await browser().post('/api/auth/login', { passkey })).status).toBe(401);
     expect((await browser().post('/api/auth/login', { passkey })).status).toBe(429);
     const a = await customer();
-    for (let i = 0; i < 20; i++) expect((await a.post('/api/billing/create-order')).status).toBe(200);
-    expect((await a.post('/api/billing/create-order')).status).toBe(429);
+    for (let i = 0; i < 20; i++) expect((await a.post('/api/billing/create-subscription')).status).toBe(200);
+    expect((await a.post('/api/billing/create-subscription')).status).toBe(429);
   });
 
   it('counts an IPv6 /64 as one address', () => {
@@ -391,9 +572,9 @@ describe('security', () => {
   it('logs no passkeys, cookies or signatures', async () => {
     const { customer, hook, logs, browser } = await setup();
     const a = await customer({ paid: true });
-    const signature = hmac(billing.keySecret, `${a.orderId}|pay_1`);
-    await a.post('/api/billing/verify', { razorpay_order_id: a.orderId, razorpay_payment_id: 'pay_1', razorpay_signature: signature });
-    await hook(captured(a.orderId), { signature: 'deadbeef'.repeat(8) });
+    const signature = hmac(billing.keySecret, `pay_1|${a.sub}`);
+    await a.post('/api/billing/verify', { razorpay_subscription_id: a.sub, razorpay_payment_id: 'pay_1', razorpay_signature: signature });
+    await hook(captured('order_1'), { signature: 'deadbeef'.repeat(8) });
     await browser().post('/api/auth/login', `{"passkey":"${a.passkey}"`);
     await a.post('/api/auth/login', { passkey: a.passkey });
     const text = logs.join('\n');

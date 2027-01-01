@@ -19,16 +19,16 @@ function loadScript(): Promise<void> {
 }
 
 /** Resolves with the signed result, or null if the parent closed the window. */
-export async function openCheckout(order: { order_id: string; key_id: string }): Promise<unknown> {
+export async function openCheckout(subscription: { subscription_id: string; key_id: string }): Promise<unknown> {
   await loadScript();
   const Razorpay = (window as CheckoutWindow).Razorpay;
   if (!Razorpay) throw new Error('Could not load the payment page');
   return new Promise((resolve) => {
     new Razorpay({
-      key: order.key_id,
-      order_id: order.order_id,
+      key: subscription.key_id,
+      subscription_id: subscription.subscription_id,
       name: 'Learning Room',
-      description: 'Premium Cloud Sync',
+      description: 'Premium Cloud Sync, monthly',
       theme: { color: '#1865F2' },
       handler: resolve,
       modal: { ondismiss: () => resolve(null) },

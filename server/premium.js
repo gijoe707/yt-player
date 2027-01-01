@@ -1,18 +1,23 @@
 import express from 'express';
 import { hmac, newAccountId, newPasskey, newSecret, normalisePasskey, safeEqual, sha256 } from './crypto.js';
+import { createSigner } from './entitlement.js';
 import { createLimiter, ipKey } from './rateLimit.js';
+import { BillingError, createSubscriptions, UNCONFIRMED_MS } from './subscriptions.js';
 import { InvalidCurriculum, validateCurriculum } from './validate.js';
 
 const COOKIE = '__Host-learning-room';
 const MINUTE = 60_000;
 const SESSION_MS = 30 * 24 * 60 * MINUTE;
-/** How long a checkout signature alone keeps premium on while the webhook has not arrived. */
-const UNCONFIRMED_MS = 72 * 60 * MINUTE;
+/** The Android app's token. Not Authorization, which APP_PASSWORD uses. */
+const DEVICE_HEADER = 'x-device-token';
+const MAX_DEVICES = 10;
 
 const isLoopback = (ip = '') => ip === '::1' || ip.replace('::ffff:', '').startsWith('127.');
 
 /** Accounts, payments and curriculum sync (master-prompt section 9). */
-export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = globalThis.fetch, log = console.log, now = Date.now }) {
+export function createPremium({ db, pepper, ownerTokenHash, billing, graceDays, entitlementKey, fetch = globalThis.fetch, log = console.log, now = Date.now }) {
+  const subscriptions = createSubscriptions({ db, billing, graceDays, fetch, log, now });
+  const signClaims = entitlementKey ? createSigner(entitlementKey) : null;
   const sql = {
     accountByHash: db.prepare('SELECT * FROM accounts WHERE token_hash = ?'),
     accountById: db.prepare('SELECT * FROM accounts WHERE id = ?'),
@@ -26,7 +31,12 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
     deleteSession: db.prepare('DELETE FROM sessions WHERE id = ?'),
     deleteSessions: db.prepare('DELETE FROM sessions WHERE account_id = ? AND id <> ?'),
     deleteExpired: db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
-    addOrder: db.prepare("INSERT INTO payments (account_id, razorpay_order_id, amount_paise, currency, status) VALUES (?, ?, ?, ?, 'created')"),
+    addDevice: db.prepare('INSERT INTO device_tokens (account_id, token_hash, label, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)'),
+    device: db.prepare('SELECT * FROM device_tokens WHERE token_hash = ?'),
+    devicesOf: db.prepare('SELECT * FROM device_tokens WHERE account_id = ? ORDER BY id'),
+    useDevice: db.prepare('UPDATE device_tokens SET last_used_at = ? WHERE id = ?'),
+    deleteDevice: db.prepare('DELETE FROM device_tokens WHERE id = ? AND account_id = ?'),
+    deleteDevices: db.prepare('DELETE FROM device_tokens WHERE account_id = ? AND id <> ?'),
     paymentsOf: db.prepare('SELECT * FROM payments WHERE account_id = ?'),
     paymentByOrder: db.prepare('SELECT * FROM payments WHERE razorpay_order_id = ?'),
     paymentById: db.prepare('SELECT * FROM payments WHERE razorpay_payment_id = ?'),
@@ -40,7 +50,10 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
 
   db.transaction(() => {
     const owner = sql.owner.get();
-    if (owner && owner.token_hash !== ownerTokenHash) sql.deleteSessions.run(owner.id, -1);
+    if (owner && owner.token_hash !== ownerTokenHash) {
+      sql.deleteSessions.run(owner.id, -1);
+      sql.deleteDevices.run(owner.id, -1);
+    }
     // Without the variable the owner account stays, but no passkey can open it.
     if (!ownerTokenHash) return owner && sql.setTokenHash.run('disabled', owner.id);
     if (owner) return sql.setTokenHash.run(ownerTokenHash, owner.id);
@@ -66,19 +79,39 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
     res.cookie(COOKIE, secret, { ...cookieOptions, maxAge: SESSION_MS });
   }
 
-  /** Recomputed from payments, so it is right whatever order the events came in. */
+  /** One-time payments made before subscriptions: confirmed ones never expire. */
+  function lifetime(accountId) {
+    const payments = sql.paymentsOf.all(accountId);
+    const paid = payments.some((p) => p.status === 'paid');
+    const unconfirmed = payments.filter((p) => p.status === 'verified').map((p) => p.verified_at + UNCONFIRMED_MS);
+    const until = paid ? null : Math.max(0, ...unconfirmed);
+    return { active: paid || until > now(), expiresAt: until || null, revoked: payments.some((p) => p.status === 'refunded' || p.status === 'disputed') };
+  }
+
+  /** Recomputed from what was paid, so it is right whatever order the events came in. */
   function refreshPremium(accountId) {
     const account = sql.accountById.get(accountId);
     if (!account) return null;
-    const payments = sql.paymentsOf.all(accountId);
-    const good = payments.some((p) => p.status === 'paid' || (p.status === 'verified' && p.verified_at > now() - UNCONFIRMED_MS));
-    const status = good ? 'active' : payments.some((p) => p.status === 'refunded' || p.status === 'disputed') ? 'revoked' : 'none';
+    const once = lifetime(accountId);
+    const monthly = subscriptions.state(accountId);
+    const active = once.active || monthly.active;
+    const status = active ? 'active' : once.revoked || monthly.revoked ? 'revoked' : 'none';
     if (status !== account.premium_status) sql.setPremium.run(status, accountId);
-    return { ...account, premium_status: status };
+    // null: no end date (owner, or a one-time payment).
+    const expiresAt = once.active ? once.expiresAt && Math.max(once.expiresAt, monthly.expiresAt ?? 0) : monthly.expiresAt;
+    return { ...account, premium_status: status, expiresAt: account.role === 'owner' ? null : expiresAt, renews: monthly.renews };
   }
 
-  /** The account behind the request's cookie, or null. */
+  /** The account behind the request's device token or cookie, or null. */
   function accountOf(req) {
+    const token = req.get(DEVICE_HEADER);
+    if (token !== undefined) {
+      const device = sql.device.get(hmac(pepper, token));
+      if (!device) return null;
+      if (now() - device.last_used_at > MINUTE) sql.useDevice.run(now(), device.id);
+      const account = refreshPremium(device.account_id);
+      return account && { ...account, deviceId: device.id };
+    }
     const secret = readCookie(req);
     const session = secret && sql.session.get(hmac(pepper, secret), now());
     if (!session) return null;
@@ -86,9 +119,17 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
     return account && { ...account, sessionId: session.id };
   }
 
+  /** A token that no longer works is answered 401, so the app can tell "revoked" from "signed out". */
+  const checkDevice = (req, res, next) => {
+    const token = req.get(DEVICE_HEADER);
+    if (token === undefined || sql.device.get(hmac(pepper, token))) return next();
+    res.status(401).json({ error: 'This device has been signed out' });
+  };
+
   const isPremium = (a) => a.role === 'owner' || a.premium_status === 'active';
   const ownFilesAllowed = (account) => (account ? account.role === 'owner' : !ownerTokenHash);
   const describe = (a) => ({ id: a.id, role: a.role, premium_status: isPremium(a) ? 'active' : a.premium_status });
+  const plan = (a) => ({ expiresAt: a.expiresAt, renews: a.renews });
 
   // --- Guards ---
 
@@ -120,14 +161,14 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
 
   // --- Razorpay webhook: signed, so no cookie, no JSON parser, no CSRF check ---
 
-  const applyEvent = db.transaction((eventId, event) => {
-    if (!sql.addEvent.run(eventId, event.event, now()).changes) return 'repeat';
+  /** One-time orders placed before subscriptions. */
+  function applyOrder(event) {
     const payment = event.payload?.payment?.entity ?? {};
     const related = event.payload?.refund?.entity ?? event.payload?.dispute?.entity ?? {};
     const paymentId = payment.id ?? related.payment_id;
     const orderId = payment.order_id ?? event.payload?.order?.entity?.id;
     const row = (orderId && sql.paymentByOrder.get(orderId)) || (paymentId && sql.paymentById.get(paymentId));
-    if (!row) return 'not ours';
+    if (!row) return null;
 
     const revoked = row.status === 'refunded' || row.status === 'disputed';
     if (event.event === 'order.paid' || event.event === 'payment.captured') {
@@ -141,6 +182,14 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
     } else return 'ignored';
     refreshPremium(row.account_id);
     return 'applied';
+  }
+
+  const applyEvent = db.transaction((eventId, event) => {
+    if (!sql.addEvent.run(eventId, event.event, now()).changes) return 'repeat';
+    const order = applyOrder(event);
+    const accountId = subscriptions.apply(event);
+    if (accountId) refreshPremium(accountId);
+    return order ?? (accountId ? 'applied' : 'not ours');
   });
 
   router.post('/billing/webhook', needBilling, express.raw({ type: () => true, limit: '1mb' }), (req, res) => {
@@ -168,17 +217,20 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
     if (!/^application\/json\s*(;|$)/i.test(req.get('content-type') || '')) return res.status(415).json({ error: 'Send JSON' });
     next();
   });
+  router.use(checkDevice);
   const smallJson = express.json({ limit: '10kb' });
 
   // --- Accounts ---
 
-  router.get('/account', (req, res) => {
+  router.get('/account', async (req, res) => {
+    const price = await subscriptions.pricePaise();
     const account = accountOf(req);
     res.json({
       enabled: true,
-      account: account && describe(account),
+      account: account && { ...describe(account), ...plan(account) },
       ownFiles: ownFilesAllowed(account),
-      pricePaise: billing ? billing.pricePaise : null,
+      payments: !!billing,
+      pricePaise: price,
     });
   });
 
@@ -190,21 +242,78 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
     res.status(201).json({ passkey, ...describe(sql.accountById.get(id)) });
   });
 
-  router.post('/auth/login', authLimit, smallJson, (req, res) => {
+  /** The account this passkey opens; otherwise answers the request and returns null. */
+  function byPasskey(req, res) {
     const token = normalisePasskey(req.body?.passkey);
     const hash = token && hmac(pepper, token);
     const wait = hash && limitAuthKey(hash);
-    if (wait) return tooMany(res, wait);
+    if (wait) return void tooMany(res, wait);
     const row = hash && sql.accountByHash.get(hash);
-    if (!row || !safeEqual(row.token_hash, hash)) return res.status(401).json({ error: 'That passkey was not recognised' });
+    if (!row || !safeEqual(row.token_hash, hash)) return void res.status(401).json({ error: 'That passkey was not recognised' });
+    return row;
+  }
+
+  router.post('/auth/login', authLimit, smallJson, (req, res) => {
+    const row = byPasskey(req, res);
+    if (!row) return;
     const old = accountOf(req);
-    if (old) sql.deleteSession.run(old.sessionId);
+    if (old?.sessionId) sql.deleteSession.run(old.sessionId);
     startSession(res, row.id);
     res.json(describe(refreshPremium(row.id)));
   });
 
+  // --- The Android app's tokens ---
+
+  router.post('/auth/device', authLimit, smallJson, (req, res) => {
+    const row = byPasskey(req, res);
+    if (!row) return;
+    const label = (typeof req.body.label === 'string' && req.body.label.trim().slice(0, 60)) || 'Android device';
+    const token = newSecret();
+    db.transaction(() => {
+      // The oldest make way, so reinstalling cannot pile up tokens for ever.
+      const old = sql.devicesOf.all(row.id).sort((a, b) => a.last_used_at - b.last_used_at);
+      for (const d of old.slice(0, Math.max(0, old.length - MAX_DEVICES + 1))) sql.deleteDevice.run(d.id, row.id);
+      sql.addDevice.run(row.id, hmac(pepper, token), label, now(), now());
+    })();
+    res.status(201).json({ token, ...describe(refreshPremium(row.id)) });
+  });
+
+  router.get('/auth/devices', needSession, (req, res) => {
+    res.json(
+      sql.devicesOf.all(req.account.id).map((d) => ({
+        id: d.id,
+        label: d.label,
+        createdAt: d.created_at,
+        lastUsedAt: d.last_used_at,
+        current: d.id === req.account.deviceId,
+      })),
+    );
+  });
+
+  router.delete('/auth/devices/:id', needSession, (req, res) => {
+    const id = req.params.id === 'current' ? req.account.deviceId : Number(req.params.id);
+    if (!Number.isInteger(id) || !sql.deleteDevice.run(id, req.account.id).changes) return res.status(404).json({ error: 'No such device' });
+    res.json({ ok: true });
+  });
+
+  router.get('/entitlement', needSession, (req, res) => {
+    if (!signClaims) return res.status(503).json({ error: 'The server has no ENTITLEMENT_PRIVATE_KEY' });
+    const a = req.account;
+    res.json(
+      signClaims({
+        accountId: a.id,
+        role: a.role,
+        premiumStatus: describe(a).premium_status,
+        expiresAt: a.expiresAt,
+        renews: a.renews,
+        issuedAt: now(),
+      }),
+    );
+  });
+
   router.post('/auth/logout', needSession, (req, res) => {
-    sql.deleteSession.run(req.account.sessionId);
+    if (req.account.deviceId) sql.deleteDevice.run(req.account.deviceId, req.account.id);
+    else sql.deleteSession.run(req.account.sessionId);
     res.clearCookie(COOKIE, cookieOptions).json({ ok: true });
   });
 
@@ -215,64 +324,83 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
     const passkey = newPasskey();
     db.transaction(() => {
       sql.setTokenHash.run(hmac(pepper, normalisePasskey(passkey)), req.account.id);
-      sql.deleteSessions.run(req.account.id, req.account.sessionId);
+      sql.deleteSessions.run(req.account.id, req.account.sessionId ?? -1);
+      sql.deleteDevices.run(req.account.id, req.account.deviceId ?? -1);
     })();
     res.json({ passkey });
   });
 
-  router.delete('/account', needSession, (req, res) => {
-    const { id, role } = req.account;
-    db.transaction(() => {
-      sql.deleteCurriculum.run(id);
-      sql.deleteSessions.run(id, -1);
-      // The operator's setting defines the owner account, so only its contents go.
-      if (role !== 'owner') sql.deleteAccount.run(id);
-    })();
-    res.clearCookie(COOKIE, cookieOptions).json({
-      ok: true,
-      message: 'The account, its curriculum and its sessions are deleted. Payment records are kept for legal tax purposes.',
-    });
-  });
+  /** Runs a payment step, turning its expected failures into answers. */
+  const billed = (job) => async (req, res) => {
+    try {
+      await job(req, res);
+    } catch (e) {
+      if (!(e instanceof BillingError)) throw e;
+      res.status(e.status).json({ error: e.message });
+    }
+  };
+
+  router.delete(
+    '/account',
+    needSession,
+    billed(async (req, res) => {
+      const { id, role } = req.account;
+      // A deleted account must never be charged again, so this comes first.
+      if (billing) await subscriptions.cancelAll(id);
+      db.transaction(() => {
+        sql.deleteCurriculum.run(id);
+        sql.deleteSessions.run(id, -1);
+        sql.deleteDevices.run(id, -1);
+        // The operator's setting defines the owner account, so only its contents go.
+        if (role !== 'owner') sql.deleteAccount.run(id);
+      })();
+      res.clearCookie(COOKIE, cookieOptions).json({
+        ok: true,
+        message: 'The account, its curriculum and its sessions are deleted. Payment records are kept for legal tax purposes.',
+      });
+    }),
+  );
 
   // --- Billing ---
 
-  router.post('/billing/create-order', needBilling, needSession, async (req, res) => {
-    const wait = limitOrders(req.account.id);
-    if (wait) return tooMany(res, wait);
-    if (isPremium(req.account)) return res.status(409).json({ error: 'Premium is already active' });
+  router.post(
+    '/billing/create-subscription',
+    needBilling,
+    needSession,
+    billed(async (req, res) => {
+      const wait = limitOrders(req.account.id);
+      if (wait) return tooMany(res, wait);
+      if (isPremium(req.account)) return res.status(409).json({ error: 'Premium is already active' });
+      res.json({ subscription_id: await subscriptions.create(req.account.id), key_id: billing.keyId });
+    }),
+  );
 
-    const amount = billing.pricePaise;
-    let order;
-    try {
-      const r = await fetch('https://api.razorpay.com/v1/orders', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Basic ${Buffer.from(`${billing.keyId}:${billing.keySecret}`).toString('base64')}`,
-        },
-        body: JSON.stringify({ amount, currency: 'INR', receipt: `acct_${req.account.id}_${now()}` }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!r.ok) log(`razorpay create-order answered ${r.status}`);
-      else order = await r.json();
-    } catch (e) {
-      log(`razorpay create-order failed: ${e.name}`);
-    }
-    if (!order?.id) return res.status(502).json({ error: 'Could not reach the payment service' });
-    sql.addOrder.run(req.account.id, order.id, amount, 'INR');
-    res.json({ order_id: order.id, key_id: billing.keyId });
-  });
+  router.post(
+    '/billing/verify',
+    needBilling,
+    needSession,
+    smallJson,
+    billed((req, res) => {
+      const { razorpay_subscription_id: subscriptionId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body ?? {};
+      if (![subscriptionId, paymentId, signature].every((v) => typeof v === 'string' && v)) {
+        return res.status(400).json({ error: 'Incomplete payment details' });
+      }
+      subscriptions.verify(req.account.id, paymentId, subscriptionId, signature);
+      const account = refreshPremium(req.account.id);
+      res.json({ ...describe(account), ...plan(account) });
+    }),
+  );
 
-  router.post('/billing/verify', needBilling, needSession, smallJson, (req, res) => {
-    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body ?? {};
-    if (![orderId, paymentId, signature].every((v) => typeof v === 'string' && v)) return res.status(400).json({ error: 'Incomplete payment details' });
-    const row = sql.paymentByOrder.get(orderId);
-    if (!row || row.account_id !== req.account.id || !safeEqual(hmac(billing.keySecret, `${orderId}|${paymentId}`), signature)) {
-      return res.status(400).json({ error: 'The payment could not be verified' });
-    }
-    if (row.status === 'created') sql.setPayment.run('verified', paymentId, now(), row.id);
-    res.json(describe(refreshPremium(req.account.id)));
-  });
+  router.post(
+    '/billing/cancel',
+    needBilling,
+    needSession,
+    billed(async (req, res) => {
+      await subscriptions.cancel(req.account.id);
+      const account = refreshPremium(req.account.id);
+      res.json({ ...describe(account), ...plan(account) });
+    }),
+  );
 
   // --- Curriculum ---
 
@@ -306,6 +434,8 @@ export function createPremium({ db, pepper, ownerTokenHash, billing, fetch = glo
 
   /** For /api/media and /media: the owner's files are not for customers. */
   const ownFilesOnly = (req, res, next) => {
+    const token = req.get(DEVICE_HEADER);
+    if (token !== undefined && !sql.device.get(hmac(pepper, token))) return res.status(401).json({ error: 'This device has been signed out' });
     const account = accountOf(req);
     if (ownFilesAllowed(account)) return next();
     res.status(account ? 403 : 401).json({ error: 'Only the owner can use these files' });
