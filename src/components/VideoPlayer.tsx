@@ -1,5 +1,6 @@
 import { AlertCircle, CheckCircle2, Loader2, Maximize, Minimize, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { boxAspect } from '../utils/shape';
 import type { Settings, VideoNode } from '../types/curriculum';
 import { formatTime } from '../utils/youtube';
 import { type EngineHandle, FileEngine, type PlayerStatus, YouTubeEngine } from './engines';
@@ -42,6 +43,8 @@ export default function VideoPlayer({ video, settings, hasNext, onNext, onProgre
   const [muted, setMuted] = useState(false);
   const [rate, setRate] = useState(1);
   const [fullscreen, setFullscreen] = useState(false);
+  const [shape, setShape] = useState({ id: '', aspect: 16 / 9 });
+  const onAspect = useCallback((aspect: number) => setShape({ id: video.id, aspect }), [video.id]);
   const tapTimer = useRef<number>(undefined);
   const lastSaved = useRef(0);
   const status = useRef<PlayerStatus>('loading');
@@ -162,7 +165,10 @@ export default function VideoPlayer({ video, settings, hasNext, onNext, onProgre
       (isYouTube && settings.hideWhenPaused && state.status === 'paused'));
   const busy = state.status === 'loading' || (state.status === 'buffering' && !state.tapThrough);
 
-  const engineProps = { ref: engine, startAt: state.startAt, volume, muted, rate, onStatus: handleStatus, onTime: handleTime };
+  const engineProps = { ref: engine, startAt: state.startAt, volume, muted, rate, onStatus: handleStatus, onTime: handleTime, onAspect };
+  const shapeOfBox = boxAspect(shape.id === video.id ? shape.aspect : 16 / 9);
+  // Never taller than the screen, less the controls in fullscreen.
+  const maxWidth = `calc(${fullscreen ? '(100vh - 5.5rem)' : '70vh'} * ${shapeOfBox})`;
 
   return (
     <div
@@ -172,8 +178,8 @@ export default function VideoPlayer({ video, settings, hasNext, onNext, onProgre
     >
       <div className={`flex items-center justify-center ${fullscreen ? 'min-h-0 flex-1' : ''}`}>
         <div
-          className="relative aspect-video w-full overflow-hidden bg-black"
-          style={fullscreen ? { maxWidth: 'calc((100vh - 5.5rem) * 16 / 9)' } : undefined}
+          className="relative w-full overflow-hidden bg-black"
+          style={{ aspectRatio: shapeOfBox, maxWidth: fullscreen || shapeOfBox <= 1 ? maxWidth : undefined }}
         >
           {state.id === video.id &&
             (video.youtubeId ? (

@@ -73,6 +73,32 @@ const usable = (item) =>
   !/^\[(private|deleted) video\]$/i.test(item.title) &&
   (item.kind === 'video' ? VIDEO_ID.test(item.id) : isListId(item.id));
 
+/** Width over height of a JPEG, read from its frame header. */
+export function jpegAspect(bytes) {
+  for (let i = 2; i + 9 < bytes.length; i += 2 + bytes.readUInt16BE(i + 2)) {
+    // 0xC0 to 0xC3 start the frame, which holds the height and then the width.
+    if (bytes[i + 1] >= 0xc0 && bytes[i + 1] <= 0xc3) {
+      const height = bytes.readUInt16BE(i + 5);
+      const width = bytes.readUInt16BE(i + 7);
+      return width && height ? width / height : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The shape of the picture itself, from its first frame. oEmbed calls Shorts 16:9,
+ * so it cannot be trusted for vertical videos.
+ */
+export async function frameAspect(videoId, fetchImpl = fetch) {
+  try {
+    const res = await fetchImpl(`https://i.ytimg.com/vi/${videoId}/frame0.jpg`, { signal: AbortSignal.timeout(8000) });
+    return res.ok ? jpegAspect(Buffer.from(await res.arrayBuffer())) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Results in the order YouTube gave them, whichever shape each one has. */
 function items(node, found = []) {
   if (node && typeof node === 'object') {

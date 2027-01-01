@@ -6,15 +6,15 @@
 - [ ] Choose the monthly price (it is set in the Razorpay plan).
 - [ ] On the deployed HTTPS site: subscribe in test mode, see a renewal, cancel, and refund once. Event names and signature format follow Razorpay's docs but have only met a stand-in (T33, also T28).
 - [ ] Add the subscription events to the webhook in the Razorpay dashboard (list in README).
-- [ ] Run `npm run entitlement-key`; the private key goes in the server's `.env`, the public key in the app build.
+- [x] Entitlement key pair made; the private key is in `C:\Users\Reuben\.android\learning-room-entitlement.env`.
 - [ ] Confirm the choices made: 3 grace days; one-time payers keep premium; app tokens never expire (10 per account); 120 monthly cycles.
 - [ ] Ask Razorpay whether an app installed outside Google Play needs approval before live payments.
 
 ## Android app
 
-- [ ] Set `serverUrl` (https) and `entitlementPublicKey` in `../yt-player-android/local.properties`, then rebuild the release APK. The one built now has a placeholder address: YouTube videos play in it, but search, sign-in, premium and sync will not work.
+- [x] App release built for `https://learn.bharathi.app` with its entitlement public key.
+- [ ] Deploy the latest `master` to `learn.bharathi.app` (it runs an older version with no search or accounts), with `ENTITLEMENT_PRIVATE_KEY` from `C:\Users\Reuben\.android\learning-room-entitlement.env` in its `.env`.
 - [ ] Back up `%USERPROFILE%\.android\learning-room-release.jks` and `../yt-player-android/keystore.properties`. Without both, no update can be installed over an existing copy.
-- [ ] Put `ENTITLEMENT_PRIVATE_KEY` on the server, or the app signs in but never shows premium.
 - [ ] With Razorpay test keys, pay and cancel once from the app. Only the checkout sheet opening was tried (with a fake key); the success callback has never run.
 - [ ] Check what the Razorpay Android SDK collects, against the "minimum data, no tracking" rule.
 - [ ] Decide where the APK is downloaded from.

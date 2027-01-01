@@ -1,3 +1,4 @@
+import { frameAspect, jpegAspect } from './youtube.js';
 import { createHmac, generateKeyPairSync, verify } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -603,5 +604,21 @@ describe('TRUST_PROXY', () => {
     expect(trusts({}, '172.18.0.2')).toBe(false);
     expect(trusts({ TRUST_PROXY: 'loopback, uniquelocal' }, '172.18.0.2')).toBe(true);
     expect(trusts({ TRUST_PROXY: 'loopback, uniquelocal' }, '203.0.113.9')).toBe(false);
+  });
+});
+
+describe('video shape', () => {
+  // A JPEG cut down to its start marker, one other segment and the frame header.
+  const jpeg = (width, height) =>
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xc0, 0, 11, 8, height >> 8, height & 255, width >> 8, width & 255, 1, 0, 0]);
+
+  it('reads width over height from the first frame', async () => {
+    expect(jpegAspect(jpeg(268, 480))).toBeCloseTo(268 / 480);
+    expect(await frameAspect('abcdefghijk', async () => new Response(jpeg(320, 240)))).toBeCloseTo(4 / 3);
+  });
+
+  it('says nothing when there is no frame', async () => {
+    expect(await frameAspect('abcdefghijk', async () => new Response('', { status: 404 }))).toBeNull();
+    expect(jpegAspect(Buffer.from('not a picture at all'))).toBeNull();
   });
 });

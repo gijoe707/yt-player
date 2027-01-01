@@ -1,4 +1,5 @@
 import { type Ref, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { boxAspect } from '../utils/shape';
 import { fetchVideoInfo } from '../utils/youtube';
 
 export type PlayerStatus = 'loading' | 'ready' | 'playing' | 'paused' | 'buffering' | 'ended' | 'error';
@@ -19,6 +20,8 @@ export interface EngineProps {
   rate: number;
   onStatus(status: PlayerStatus, error?: string): void;
   onTime(time: number, duration: number): void;
+  /** The picture's width over height, once known. Must keep the same identity. */
+  onAspect(aspect: number): void;
 }
 
 let apiPromise: Promise<void> | null = null;
@@ -136,18 +139,23 @@ export function YouTubeEngine(props: EngineProps & { videoId: string; signedIn: 
   // YouTube fits the picture to the frame's width, so a video narrower than 16:9
   // needs a narrower frame or its top and bottom would be cut off.
   const [aspect, setAspect] = useState(16 / 9);
+  const { onAspect } = props;
   useEffect(() => {
     let cancelled = false;
     setAspect(16 / 9);
     fetchVideoInfo(props.videoId).then(
-      (info) => !cancelled && info.aspect && setAspect(info.aspect),
+      (info) => {
+        if (cancelled || !info.aspect) return;
+        setAspect(info.aspect);
+        onAspect(info.aspect);
+      },
       () => {}, // keep the widescreen frame
     );
     return () => {
       cancelled = true;
     };
-  }, [props.videoId]);
-  const width = `${Math.min(1, aspect / (16 / 9)) * 100}%`;
+  }, [props.videoId, onAspect]);
+  const width = `${Math.min(1, aspect / boxAspect(aspect)) * 100}%`;
 
   // Three times the box height, centred: the picture stays put while YouTube's
   // title bar, logo and suggestion shelf land outside the visible area.
@@ -183,6 +191,7 @@ export function FileEngine(props: EngineProps & { src: string }) {
       disablePictureInPicture
       onLoadedMetadata={(e) => {
         const v = e.currentTarget;
+        if (v.videoWidth && v.videoHeight) props.onAspect(v.videoWidth / v.videoHeight);
         Object.assign(v, { volume: props.volume, muted: props.muted, playbackRate: props.rate });
         v.currentTime = props.startAt;
         props.onStatus('ready');
